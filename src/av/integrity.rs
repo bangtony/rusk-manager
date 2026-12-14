@@ -2,7 +2,7 @@
 //! loaded kernel drivers with their signatures, Secure Boot, VBS / HVCI, test signing, Defender,
 //! firewall, UAC, SmartScreen. A compromised kernel can lie to user mode: the page says so.
 
-use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 use super::model::{Family, Finding, Signal, Subject};
 use super::sig;
@@ -117,6 +117,12 @@ pub fn posture() -> Vec<Posture> {
     out.push(Posture { name: "SmartScreen for apps", state: match ss.as_deref() { Some("0") | Some("Off") => "Off".into(), Some(v) => format!("On ({v})"), None => "Default (on)".into() }, good: Some(!matches!(ss.as_deref(), Some("0") | Some("Off"))), note: "Warns before running unknown downloads" });
     let rdp = dword(r"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections");
     out.push(Posture { name: "Remote Desktop", state: match rdp { Some(0) => "Allowed".into(), _ => "Not allowed".into() }, good: Some(rdp != Some(0)), note: "Open RDP is a common way in" });
+    let wdigest = dword(r"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential");
+    out.push(Posture { name: "WDigest cleartext credentials", state: if wdigest == Some(1) { "Enabled (weak)".into() } else { "Disabled".into() }, good: Some(wdigest != Some(1)), note: "UseLogonCredential=1 caches plaintext passwords in LSASS memory" });
+    let aie_lm = dword(r"SOFTWARE\Policies\Microsoft\Windows\Installer", "AlwaysInstallElevated") == Some(1);
+    let aie_cu = reg(HKEY_CURRENT_USER, r"SOFTWARE\Policies\Microsoft\Windows\Installer", "AlwaysInstallElevated").and_then(|v| v.parse::<u32>().ok()) == Some(1);
+    let aie = aie_lm && aie_cu;
+    out.push(Posture { name: "MSI AlwaysInstallElevated", state: if aie { "Enabled (privilege escalation risk)".into() } else { "Off".into() }, good: Some(!aie), note: "Lets any user run MSI packages as SYSTEM" });
     out
 }
 
@@ -132,6 +138,8 @@ pub fn posture_findings(items: &[Posture]) -> Vec<Finding> {
             "Microsoft Defender real-time protection" => ("POSTURE_DEFENDER_OFF", 30, "T1562.001"),
             "Defender tamper protection" => ("POSTURE_TAMPER_OFF", 15, "T1562.001"),
             "User Account Control" => ("POSTURE_UAC_WEAK", 20, "T1548.002"),
+            "WDigest cleartext credentials" => ("POSTURE_WDIGEST_CLEARTEXT", 30, "T1003.001"),
+            "MSI AlwaysInstallElevated" => ("POSTURE_ALWAYS_INSTALL_ELEVATED", 25, "T1548"),
             n if n.starts_with("Firewall") => ("POSTURE_FIREWALL_OFF", 20, "T1562.004"),
             _ => continue,
         };

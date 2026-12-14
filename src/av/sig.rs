@@ -41,18 +41,20 @@ pub struct SigInfo {
     pub source: SigSource,
     /// Signer subject from the verified chain (not the version resource's CompanyName).
     pub signer: String,
+    /// Verified leaf is a Microsoft publisher AND chains to a trusted Microsoft root CA.
+    pub ms_chain: bool,
     pub checked_ms: i64,
 }
 
 impl SigInfo {
     pub fn not_checked() -> SigInfo {
-        SigInfo { status: SigStatus::NotChecked, source: SigSource::Unknown, signer: String::new(), checked_ms: 0 }
+        SigInfo { status: SigStatus::NotChecked, source: SigSource::Unknown, signer: String::new(), ms_chain: false, checked_ms: 0 }
     }
     pub fn verified(&self) -> bool {
         self.status == SigStatus::Verified
     }
     pub fn microsoft(&self) -> bool {
-        self.verified() && self.signer.to_lowercase().starts_with("microsoft")
+        self.verified() && self.ms_chain
     }
     /// Definitely unsigned or broken (NotChecked / Error are unknown, not "unsigned").
     pub fn bad(&self) -> bool {
@@ -90,7 +92,13 @@ const TRUST_E_NOSIGNATURE: u32 = 0x800B0100;
 const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = 0x800B0003;
 const TRUST_E_PROVIDER_UNKNOWN: u32 = 0x800B0001;
 
-static CACHE: Mutex<Option<HashMap<String, (u64, i64, SigInfo)>>> = Mutex::new(None);
+/// Maximum age of a cached signature verification (14 days).
+const CACHE_TTL_MS: i64 = 14 * 86_400_000;
+
+/// Cached by path + size + last write time (a changed file or expired cache entry is verified
+/// again). Entries loaded from disk are marked `from_disk = true` so Microsoft claims in
+/// user-writable folders are always re-verified live at least once per session.
+static CACHE: Mutex<Option<HashMap<String, (u64, i64, SigInfo, bool)>>> = Mutex::new(None);
 
 /// Cached by path + size + last write time (a changed file is verified again).
 pub fn verify_cached(path: &str) -> SigInfo {
@@ -98,18 +106,21 @@ pub fn verify_cached(path: &str) -> SigInfo {
         return SigInfo::not_checked();
     }
     let key = path.to_lowercase();
+    let now = super::util::now_ms();
     let Some((size, mtime)) = super::util::file_meta(path) else {
-        return SigInfo { status: SigStatus::Error("file not accessible".into()), source: SigSource::Unknown, signer: String::new(), checked_ms: super::util::now_ms() };
+        return SigInfo { status: SigStatus::Error("file not accessible".into()), source: SigSource::Unknown, signer: String::new(), ms_chain: false, checked_ms: now };
     };
     if let Some(map) = CACHE.lock().as_ref() {
-        if let Some((s, m, info)) = map.get(&key) {
-            if *s == size && *m == mtime {
+        if let Some((s, m, info, from_disk)) = map.get(&key) {
+            let fresh = info.checked_ms > 0 && now.saturating_sub(info.checked_ms) < CACHE_TTL_MS;
+            let suspicious_disk_claim = *from_disk && info.microsoft() && super::util::user_writable(&key);
+            if *s == size && *m == mtime && fresh && !suspicious_disk_claim {
                 return info.clone();
             }
         }
     }
     let info = verify(path);
-    CACHE.lock().get_or_insert_with(HashMap::new).insert(key, (size, mtime, info.clone()));
+    CACHE.lock().get_or_insert_with(HashMap::new).insert(key, (size, mtime, info.clone(), false));
     DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     info
 }
@@ -121,32 +132,31 @@ pub fn peek(path: &str) -> Option<SigInfo> {
 
 pub fn verify(path: &str) -> SigInfo {
     let now = super::util::now_ms();
-    let (code, signer) = verify_embedded(path);
+    let (code, signer, ms_chain) = verify_embedded(path);
     if code == 0 {
-        return SigInfo { status: SigStatus::Verified, source: SigSource::Embedded, signer, checked_ms: now };
+        return SigInfo { status: SigStatus::Verified, source: SigSource::Embedded, signer, ms_chain, checked_ms: now };
     }
     if code == TRUST_E_NOSIGNATURE || code == TRUST_E_SUBJECT_FORM_UNKNOWN || code == TRUST_E_PROVIDER_UNKNOWN {
         match verify_catalog(path) {
-            Some((0, signer)) => SigInfo { status: SigStatus::Verified, source: SigSource::Catalog, signer, checked_ms: now },
-            Some((c, _)) => SigInfo { status: SigStatus::Invalid(c), source: SigSource::Catalog, signer: String::new(), checked_ms: now },
-            None => SigInfo { status: SigStatus::NoSignature, source: SigSource::None, signer: String::new(), checked_ms: now },
+            Some((0, signer, ms_chain)) => SigInfo { status: SigStatus::Verified, source: SigSource::Catalog, signer, ms_chain, checked_ms: now },
+            Some((c, _, _)) => SigInfo { status: SigStatus::Invalid(c), source: SigSource::Catalog, signer: String::new(), ms_chain: false, checked_ms: now },
+            None => SigInfo { status: SigStatus::NoSignature, source: SigSource::None, signer: String::new(), ms_chain: false, checked_ms: now },
         }
     } else {
-        SigInfo { status: SigStatus::Invalid(code), source: SigSource::Embedded, signer: String::new(), checked_ms: now }
+        SigInfo { status: SigStatus::Invalid(code), source: SigSource::Embedded, signer: String::new(), ms_chain: false, checked_ms: now }
     }
 }
 
-unsafe fn signer_of(state: HANDLE) -> String {
+pub(crate) fn is_microsoft_chain(leaf: &str, root: &str) -> bool {
+    let leaf_l = leaf.trim().to_ascii_lowercase();
+    let root_l = root.trim().to_ascii_lowercase();
+    let leaf_ok = (leaf_l == "microsoft corporation" || leaf_l.starts_with("microsoft ")) && !leaf_l.contains("test");
+    let root_ok = root_l.starts_with("microsoft ") && (root_l.contains("root") || root_l.contains("authority")) && !root_l.contains("test");
+    leaf_ok && root_ok
+}
+
+unsafe fn cert_simple_name(cert: *const windows::Win32::Security::Cryptography::CERT_CONTEXT) -> String {
     use windows::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE};
-    let prov = WTHelperProvDataFromStateData(state);
-    if prov.is_null() {
-        return String::new();
-    }
-    let sgnr = WTHelperGetProvSignerFromChain(prov, 0, false, 0);
-    if sgnr.is_null() || (*sgnr).csCertChain == 0 || (*sgnr).pasCertChain.is_null() {
-        return String::new();
-    }
-    let cert = (*(*sgnr).pasCertChain).pCert;
     if cert.is_null() {
         return String::new();
     }
@@ -158,18 +168,34 @@ unsafe fn signer_of(state: HANDLE) -> String {
     String::from_utf16_lossy(&buf[..n as usize - 1])
 }
 
-fn run_trust(data: &mut WINTRUST_DATA) -> (u32, String) {
+unsafe fn signer_of(state: HANDLE) -> (String, bool) {
+    let prov = WTHelperProvDataFromStateData(state);
+    if prov.is_null() {
+        return (String::new(), false);
+    }
+    let sgnr = WTHelperGetProvSignerFromChain(prov, 0, false, 0);
+    if sgnr.is_null() || (*sgnr).csCertChain == 0 || (*sgnr).pasCertChain.is_null() {
+        return (String::new(), false);
+    }
+    let chain = std::slice::from_raw_parts((*sgnr).pasCertChain, (*sgnr).csCertChain as usize);
+    let leaf = cert_simple_name(chain[0].pCert);
+    let root = cert_simple_name(chain[chain.len() - 1].pCert);
+    let ms = is_microsoft_chain(&leaf, &root);
+    (leaf, ms)
+}
+
+fn run_trust(data: &mut WINTRUST_DATA) -> (u32, String, bool) {
     let mut action: GUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     unsafe {
         let r = WinVerifyTrust(HWND(-1isize as *mut _), &mut action, data as *mut _ as *mut c_void) as u32;
-        let signer = if r == 0 { signer_of(data.hWVTStateData) } else { String::new() };
+        let (signer, ms) = if r == 0 { signer_of(data.hWVTStateData) } else { (String::new(), false) };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = WinVerifyTrust(HWND(-1isize as *mut _), &mut action, data as *mut _ as *mut c_void);
-        (r, signer)
+        (r, signer, ms)
     }
 }
 
-fn verify_embedded(path: &str) -> (u32, String) {
+fn verify_embedded(path: &str) -> (u32, String, bool) {
     let wide = to_wide_null(path);
     let mut file = WINTRUST_FILE_INFO { cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32, pcwszFilePath: PCWSTR(wide.as_ptr()), ..Default::default() };
     let mut data = WINTRUST_DATA {
@@ -187,7 +213,7 @@ fn verify_embedded(path: &str) -> (u32, String) {
 
 /// Catalog signature: hash the file the way the catalogs do (SHA-256, then SHA-1 for older
 /// catalogs), find a catalog that lists it and verify the member against that catalog.
-fn verify_catalog(path: &str) -> Option<(u32, String)> {
+fn verify_catalog(path: &str) -> Option<(u32, String, bool)> {
     use windows::Win32::Security::Cryptography::Catalog::{
         CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2, CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext, CryptCATAdminReleaseContext,
         CryptCATCatalogInfoFromContext, CATALOG_INFO,
@@ -253,16 +279,32 @@ fn verify_catalog(path: &str) -> Option<(u32, String)> {
 }
 
 fn cache_file() -> std::path::PathBuf {
-    super::util::data_dir().join("signature_cache.json")
+    super::util::data_dir().join("signature_cache.dat")
 }
 
 static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Loads verified results of earlier runs (path + size + write time): a file that didn't
-/// change is never verified again, so restarts cost no disk / CPU for signatures.
+/// Loads DPAPI-sealed verified results of earlier runs (path + size + write time). Tampered or
+/// unsealed files are discarded and rebuilt fresh.
 pub fn load_disk() {
-    let Some(v) = std::fs::read(cache_file()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return };
+    // Clean up any legacy plaintext signature_cache.json from older versions.
+    let legacy = super::util::data_dir().join("signature_cache.json");
+    if legacy.exists() {
+        let _ = std::fs::remove_file(legacy);
+    }
+    let Ok(raw) = std::fs::read(cache_file()) else { return };
+    let bytes = match super::util::open_cache("sig-cache", &raw) {
+        Ok(b) => b,
+        Err(tampered) => {
+            if tampered {
+                super::quarantine::audit("CACHE_TAMPERED", "signature_cache.dat failed DPAPI verification; rebuilding");
+            }
+            return;
+        }
+    };
+    let Some(v) = serde_json::from_slice::<serde_json::Value>(&bytes).ok() else { return };
     let Some(obj) = v.as_object() else { return };
+    let now = super::util::now_ms();
     let mut map = HashMap::new();
     for (k, e) in obj {
         let a = |i: usize| e.get(i);
@@ -283,7 +325,11 @@ pub fn load_disk() {
         };
         let signer = a(4).and_then(|x| x.as_str()).unwrap_or_default().to_string();
         let checked = a(5).and_then(|x| x.as_i64()).unwrap_or(0);
-        map.insert(k.clone(), (size, mtime, SigInfo { status, source, signer, checked_ms: checked }));
+        let ms_chain = a(6).and_then(|x| x.as_bool()).unwrap_or(false);
+        if checked <= 0 || now.saturating_sub(checked) >= CACHE_TTL_MS {
+            continue;
+        }
+        map.insert(k.clone(), (size, mtime, SigInfo { status, source, signer, ms_chain, checked_ms: checked }, true));
     }
     let mut c = CACHE.lock();
     let cur = c.get_or_insert_with(HashMap::new);
@@ -299,7 +345,7 @@ pub fn save_disk() {
     let guard = CACHE.lock();
     let Some(map) = guard.as_ref() else { return };
     let mut obj = serde_json::Map::new();
-    for (k, (size, mtime, info)) in map {
+    for (k, (size, mtime, info, _)) in map {
         let code: i64 = match info.status {
             SigStatus::Verified => 0,
             SigStatus::NoSignature => 1,
@@ -312,8 +358,41 @@ pub fn save_disk() {
             SigSource::None => 3,
             SigSource::Unknown => 0,
         };
-        obj.insert(k.clone(), serde_json::json!([size, mtime, code, src, info.signer, info.checked_ms]));
+        obj.insert(k.clone(), serde_json::json!([size, mtime, code, src, info.signer, info.checked_ms, info.ms_chain]));
     }
     drop(guard);
-    let _ = std::fs::write(cache_file(), serde_json::Value::Object(obj).to_string());
+    let plain = serde_json::Value::Object(obj).to_string();
+    if let Ok(sealed) = super::util::seal_cache("sig-cache", plain.as_bytes()) {
+        let _ = std::fs::write(cache_file(), sealed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microsoft_chain_validation() {
+        assert!(is_microsoft_chain("Microsoft Windows", "Microsoft Root Certificate Authority 2010"));
+        assert!(is_microsoft_chain("Microsoft Corporation", "Microsoft Root Certificate Authority 2011"));
+        assert!(is_microsoft_chain("Microsoft Windows Publisher", "Microsoft Root Authority"));
+        // Reject look-alike prefix, rogue roots, and test roots.
+        assert!(!is_microsoft_chain("Microsoftware Inc", "Microsoft Root Certificate Authority 2010"));
+        assert!(!is_microsoft_chain("Microsoft Windows", "Rogue Local Root CA"));
+        assert!(!is_microsoft_chain("Microsoft Windows", "Microsoft Testing Root Certificate Authority 2010"));
+        assert!(!is_microsoft_chain("Microsoft Test Signing", "Microsoft Root Certificate Authority 2010"));
+    }
+
+    #[test]
+    fn real_windows_binaries_verify_as_microsoft() {
+        let s32 = &super::super::util::dirs().system32;
+        for bin in ["svchost.exe", "cmd.exe", "notepad.exe", r"WindowsPowerShell\v1.0\powershell.exe"] {
+            let p = format!(r"{s32}\{bin}");
+            if std::path::Path::new(&p).exists() {
+                let info = verify(&p);
+                assert!(info.verified(), "{p} should verify, got: {:?}", info);
+                assert!(info.microsoft(), "{p} should be Microsoft-chained, got: {:?}", info);
+            }
+        }
+    }
 }

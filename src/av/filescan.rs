@@ -297,6 +297,8 @@ pub fn interesting(path_lower: &str, all: bool) -> bool {
 fn text_of(data: &[u8]) -> String {
     if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
         String::from_utf16_lossy(&data[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    } else if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+        String::from_utf16_lossy(&data[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>())
     } else {
         String::from_utf8_lossy(data).to_string()
     }
@@ -307,15 +309,18 @@ fn script_signals(kind: &str, text: &str) -> Vec<Signal> {
     let mut out = Vec::new();
     let mut add = |rule: &'static str, w: u32, title: &str, ev: String, tech: &'static str| out.push(Signal::new(rule, Family::Behavior, w, title.to_string(), ev).t(tech));
     let count = |k: &str| t.matches(k).count();
-    let dl = ["downloadstring", "downloadfile", "invoke-webrequest", "net.webclient", "msxml2.xmlhttp", "winhttp.winhttprequest", "start-bitstransfer", "urldownloadtofile", "bitsadmin /transfer", "certutil -urlcache", "curl ", "wget "].iter().filter(|k| t.contains(**k)).count();
-    let exec = ["iex", "invoke-expression", "wscript.shell", "shell.application", ".run(", "shellexecute", "start-process", "createobject(\"wscript.shell\")", "eval(", "execute(", "executeglobal"].iter().filter(|k| t.contains(**k)).count();
+    let dl = ["downloadstring", "downloadfile", "invoke-webrequest", "net.webclient", "msxml2.xmlhttp", "winhttp.winhttprequest", "start-bitstransfer", "urldownloadtofile", "bitsadmin /transfer", "certutil -urlcache", "curl ", "wget ", "adodb.stream"].iter().filter(|k| t.contains(**k)).count();
+    let exec = ["iex", "invoke-expression", "wscript.shell", "shell.application", ".run(", "shellexecute", "start-process", "createobject(\"wscript.shell\")", "eval(", "execute(", "executeglobal", "savetofile"].iter().filter(|k| t.contains(**k)).count();
     if dl > 0 && exec > 0 {
-        add("SCRIPT_DOWNLOAD_EXECUTE", 35, "Script downloads and runs code", format!("{dl} download and {exec} execute constructs"), "T1105");
+        add("SCRIPT_DOWNLOAD_EXECUTE", 35, "Script downloads and runs/writes code", format!("{dl} download and {exec} execute constructs"), "T1105");
     }
-    let decode = t.contains("frombase64string") || t.contains("-encodedcommand") || t.contains(" -enc ");
+    let decode = t.contains("frombase64string") || t.contains("-encodedcommand") || t.contains(" -enc ") || t.contains(" -ec ");
     let run = ["iex", "invoke-expression", "[reflection.assembly]::load", "assembly.load", "eval(", "execute("].iter().any(|k| t.contains(k));
     if decode && run {
         add("SCRIPT_ENCODED_PAYLOAD", 20, "Script decodes an encoded payload", String::new(), "T1140");
+    }
+    if (t.contains("executionpolicy bypass") || t.contains("-ep bypass") || t.contains("-exec bypass")) && (t.contains("-w hidden") || t.contains("-w 1") || t.contains("-windowstyle hidden")) {
+        add("SCRIPT_HIDDEN_BYPASS", 20, "Script launches hidden PowerShell with execution policy bypass", String::new(), "T1059.001");
     }
     let longest_b64 = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')).map(str::len).max().unwrap_or(0);
     if longest_b64 > 2000 {
@@ -358,7 +363,7 @@ fn zip_signals(data: &[u8], file_len: u64) -> (Vec<Signal>, Vec<String>) {
     let count = rd16(e + 10);
     let cd_off = rd32(e + 16) as usize;
     let mut p = cd_off;
-    let (mut total_unc, mut encrypted, mut execs, mut doubles) = (0u64, 0usize, Vec::new(), Vec::new());
+    let (mut total_unc, mut encrypted, mut execs, mut doubles, mut traversals) = (0u64, 0usize, Vec::new(), Vec::new(), Vec::new());
     for _ in 0..count.min(20000) {
         if data.get(p..p + 4) != Some(b"PK\x01\x02") {
             break;
@@ -374,6 +379,9 @@ fn zip_signals(data: &[u8], file_len: u64) -> (Vec<Signal>, Vec<String>) {
             encrypted += 1;
         }
         let ln = name.to_lowercase();
+        if ln.contains("../") || ln.contains("..\\") || ln.starts_with('/') || ln.starts_with('\\') || ln.as_bytes().get(1) == Some(&b':') {
+            traversals.push(name.clone());
+        }
         let ext = ln.rsplit('.').next().unwrap_or("");
         if ["exe", "scr", "com", "pif", "js", "jse", "vbs", "vbe", "wsf", "hta", "lnk", "bat", "cmd", "ps1", "iso", "img", "msi", "dll", "cpl"].contains(&ext) {
             execs.push(name.clone());
@@ -383,6 +391,9 @@ fn zip_signals(data: &[u8], file_len: u64) -> (Vec<Signal>, Vec<String>) {
             doubles.push(name.clone());
         }
         p += 46 + nlen + xlen + clen;
+    }
+    if !traversals.is_empty() {
+        out.push(Signal::new("ARCHIVE_PATH_TRAVERSAL", Family::Behavior, 35, "Archive entry uses path traversal (Zip Slip)", traversals.iter().take(4).cloned().collect::<Vec<_>>().join(", ")).t("T1204.002"));
     }
     if !execs.is_empty() {
         out.push(Signal::new("ARCHIVE_EXECUTABLE_INSIDE", Family::File, 10, format!("Archive contains {} executable / script file(s)", execs.len()), execs.iter().take(5).cloned().collect::<Vec<_>>().join(", ")).t("T1204.002"));
@@ -404,7 +415,7 @@ fn zip_signals(data: &[u8], file_len: u64) -> (Vec<Signal>, Vec<String>) {
 
 const DOC: [&str; 14] = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "jpg", "jpeg", "png", "txt", "rtf", "mp3", "mp4"];
 
-fn pe_signals(pe: &super::pe::Pe, name_lower: &str, signed: bool, in_win: bool) -> Vec<Signal> {
+fn pe_signals(pe: &super::pe::Pe, data: &[u8], name_lower: &str, signed: bool, in_win: bool) -> Vec<Signal> {
     let mut out = Vec::new();
     let packers = ["UPX0", "UPX1", ".aspack", ".adata", ".themida", ".vmp0", ".vmp1", ".petite", ".nsp0", ".nsp1", ".MPRESS1", ".enigma1", "pebundle", ".packed"];
     let found: Vec<&str> = pe.sections.iter().filter(|s| packers.iter().any(|p| s.name.eq_ignore_ascii_case(p))).map(|s| s.name.as_str()).collect();
@@ -439,6 +450,15 @@ fn pe_signals(pe: &super::pe::Pe, name_lower: &str, signed: bool, in_win: bool) 
     // A real kernel driver imports the kernel; native apps (autochk) and keyboard layouts don't.
     if pe.sys_like() && !in_win && !name_lower.ends_with(".sys") {
         out.push(Signal::new("PE_DRIVER_DISGUISED", Family::File, 20, "A kernel driver with a non-driver extension", String::new()).t("T1036.008"));
+    }
+    // Large high-entropy unsigned overlay (> 1 MB, entropy > 7.4): often a hidden encrypted payload.
+    if !signed && !in_win && pe.overlay > (1 << 20) {
+        let ov_start = data.len().saturating_sub(pe.overlay.min(data.len() as u64) as usize);
+        let sample = &data[ov_start..data.len().min(ov_start + (512 * 1024))];
+        let ent = super::pe::entropy(sample);
+        if ent > 7.4 {
+            out.push(Signal::new("PE_HIGH_ENTROPY_OVERLAY", Family::File, 10, "Large high-entropy appended overlay on unsigned executable", format!("{} KB, entropy {ent:.2}", pe.overlay >> 10)).t("T1027.009"));
+        }
     }
     out
 }
@@ -535,7 +555,7 @@ pub fn analyze(path: &str, rules: &[Rule], iocs: &HashMap<String, String>, check
         "PE executable" => {
             if !ms_signed {
                 match super::pe::parse(&data, size) {
-                    Some(pe) => signals.extend(pe_signals(&pe, &name, signed, in_win)),
+                    Some(pe) => signals.extend(pe_signals(&pe, &data, &name, signed, in_win)),
                     None => signals.push(Signal::new("PE_MALFORMED", Family::File, 10, "Malformed PE headers", String::new())),
                 }
             }
@@ -568,6 +588,9 @@ pub fn analyze(path: &str, rules: &[Rule], iocs: &HashMap<String, String>, check
                 if ["powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe", "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "conhost.exe"].contains(&tn.as_str()) && !a.trim().is_empty() {
                     signals.push(Signal::new("LNK_SCRIPT_TARGET", Family::Behavior, 30, format!("Shortcut runs {tn} with arguments"), util::redact(&a.chars().take(300).collect::<String>())).t("T1204.002"));
                 }
+                if t.starts_with(r"\\") || a.contains(r"\\") && (a.contains("@ssl") || a.contains("davwwwroot")) {
+                    signals.push(Signal::new("LNK_REMOTE_TARGET", Family::Behavior, 25, "Shortcut points to a remote SMB / WebDAV share", util::redact(&t)).t("T1021.002"));
+                }
                 if a.len() > 500 {
                     signals.push(Signal::new("LNK_LONG_ARGUMENTS", Family::Behavior, 15, "Shortcut with very long hidden arguments", format!("{} characters", a.len())).t("T1027"));
                 }
@@ -579,8 +602,8 @@ pub fn analyze(path: &str, rules: &[Rule], iocs: &HashMap<String, String>, check
         "Internet shortcut" => {
             let text = text_of(&data);
             if let Some(url) = text.lines().find_map(|l| l.strip_prefix("URL=")) {
-                let u = url.to_lowercase();
-                if u.starts_with("file:") || u.ends_with(".exe") || u.ends_with(".hta") || u.ends_with(".js") || u.contains("search-ms:") {
+                let u = url.trim().to_lowercase();
+                if u.starts_with("file:") || u.starts_with(r"\\") || [".exe", ".hta", ".js", ".vbs", ".ps1", ".bat", ".cmd", ".lnk", ".scr"].iter().any(|e| u.ends_with(e)) || u.contains("search-ms:") {
                     signals.push(Signal::new("URL_RISKY_TARGET", Family::Behavior, 20, "Internet shortcut points to a file share / executable", url.to_string()).t("T1204.001"));
                 }
             }
@@ -594,10 +617,10 @@ pub fn analyze(path: &str, rules: &[Rule], iocs: &HashMap<String, String>, check
             }
         }
         "OLE document (legacy Office / MSI)" => {
-            if find(&data, b"_VBA_PROJECT") || find(&wide(b"_VBA_PROJECT"), b"") {
+            if find(&data, b"_VBA_PROJECT") || find(&data, &wide(b"_VBA_PROJECT")) {
                 signals.push(Signal::new("DOC_MACROS", Family::File, 10, "Legacy Office document with VBA macros", String::new()).t("T1137"));
             }
-            if find(&data, b"AutoOpen") || find(&data, b"Document_Open") || find(&data, b"Workbook_Open") {
+            if [b"AutoOpen".as_slice(), b"Document_Open", b"Workbook_Open", b"Auto_Open"].iter().any(|k| find(&data, k) || find(&data, &wide(k))) {
                 signals.push(Signal::new("DOC_AUTO_MACRO", Family::Behavior, 20, "Macro runs automatically when the document opens", String::new()).t("T1204.002"));
             }
         }
@@ -792,4 +815,63 @@ pub fn start(mode: Mode, custom: Option<String>, mut extra_files: Vec<String>) -
         })
         .ok();
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_ole_vba_macros_detected() {
+        // Synthetic OLE header + UTF-16LE "_VBA_PROJECT" + UTF-16LE "AutoOpen".
+        let mut data = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
+        data.extend_from_slice(&wide(b"_VBA_PROJECT"));
+        data.extend_from_slice(&wide(b"AutoOpen"));
+        assert!(find(&data, &wide(b"_VBA_PROJECT")));
+        assert!(find(&data, &wide(b"AutoOpen")));
+        assert_eq!(detect(&data, "doc"), "OLE document (legacy Office / MSI)");
+        // Verify end-to-end analyze on a temp .doc file.
+        let p = std::env::temp_dir().join(format!("rusk-test-ole-{}.doc", util::now_ms()));
+        std::fs::write(&p, &data).unwrap();
+        let res = analyze(&p.to_string_lossy(), &[], &HashMap::new(), false);
+        let _ = std::fs::remove_file(&p);
+        let f = res.finding.expect("OLE macro doc should produce a finding");
+        assert!(f.signals.iter().any(|s| s.rule_id == "DOC_MACROS"));
+        assert!(f.signals.iter().any(|s| s.rule_id == "DOC_AUTO_MACRO"));
+    }
+
+    #[test]
+    fn zip_slip_detection() {
+        // Minimal valid ZIP central directory with entry "../../evil.exe".
+        let name = b"../../evil.exe";
+        let mut zip = Vec::new();
+        // Local file header stub (so detect sees PK\x03\x04)
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&[0u8; 26]);
+        let cd_off = zip.len() as u32;
+        // Central directory header (46 bytes + name)
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&[0u8; 24]); // offsets 4..28
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes()); // nlen at +28
+        zip.extend_from_slice(&[0u8; 16]); // xlen, clen, ... up to 46
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_off;
+        // EOCD (22 bytes)
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 6]);
+        zip.extend_from_slice(&1u16.to_le_bytes()); // count at +10
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes()); // cd_off at +16
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        let (sigs, _) = zip_signals(&zip, zip.len() as u64);
+        assert!(sigs.iter().any(|s| s.rule_id == "ARCHIVE_PATH_TRAVERSAL"));
+    }
+
+    #[test]
+    fn text_of_utf16_be_and_le() {
+        let le = [0xFFu8, 0xFE, b'A', 0, b'B', 0];
+        let be = [0xFEu8, 0xFF, 0, b'A', 0, b'B'];
+        assert_eq!(text_of(&le), "AB");
+        assert_eq!(text_of(&be), "AB");
+    }
 }

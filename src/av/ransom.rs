@@ -91,14 +91,22 @@ pub fn start(on_alert: impl Fn() + Send + Sync + 'static) -> Watch {
                 }
                 if got == 0 {
                     *overflows.lock() += 1; // buffer overflow: changes were lost, state must be re-read
+                    old_name.clear();
                     continue;
                 }
                 let now = util::now_ms();
                 let mut off = 0usize;
                 let mut batch = Vec::new();
                 loop {
+                    if off + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > got as usize {
+                        break;
+                    }
                     let info = unsafe { &*(buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION) };
                     let len = info.FileNameLength as usize / 2;
+                    let name_off = off + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                    if name_off + len * 2 > got as usize {
+                        break;
+                    }
                     let name = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName.as_ptr(), len)) };
                     let full = format!(r"{folder}\{name}");
                     match info.Action.0 {
@@ -106,10 +114,13 @@ pub fn start(on_alert: impl Fn() + Send + Sync + 'static) -> Watch {
                         1 => batch.push((now, full, 2u8)), // added
                         4 => old_name = full,              // renamed: old name
                         5 => {
-                            let old_ext = old_name.rsplit('.').next().unwrap_or("").to_lowercase();
-                            let new_ext = full.rsplit('.').next().unwrap_or("").to_lowercase();
-                            if old_ext != new_ext && DOC_EXT.contains(&old_ext.as_str()) {
-                                batch.push((now, full, 1u8));
+                            if !old_name.is_empty() {
+                                let old_ext = old_name.rsplit('.').next().unwrap_or("").to_lowercase();
+                                let new_ext = full.rsplit('.').next().unwrap_or("").to_lowercase();
+                                if old_ext != new_ext && DOC_EXT.contains(&old_ext.as_str()) {
+                                    batch.push((now, full, 1u8));
+                                }
+                                old_name.clear();
                             }
                         }
                         _ => {}
@@ -117,7 +128,7 @@ pub fn start(on_alert: impl Fn() + Send + Sync + 'static) -> Watch {
                     if info.NextEntryOffset == 0 {
                         break;
                     }
-                    off += info.NextEntryOffset as usize;
+                    off = off.saturating_add(info.NextEntryOffset as usize);
                     if off >= got as usize {
                         break;
                     }
@@ -126,33 +137,48 @@ pub fn start(on_alert: impl Fn() + Send + Sync + 'static) -> Watch {
                 for e in batch {
                     win.events.push_back(e);
                 }
-                while win.events.front().is_some_and(|(t, ..)| now - *t > 10_000) {
+                // Keep 60 s of history so both fast bursts (10 s) and throttled slow ransomware (60 s) are seen.
+                while win.events.front().is_some_and(|(t, ..)| now - *t > 60_000) {
                     win.events.pop_front();
                 }
-                let mut changed = HashSet::new();
-                let mut renamed = 0usize;
-                let mut notes = HashSet::new();
-                let mut dirs = HashSet::new();
-                for (_, p, kind) in &win.events {
-                    let lower = p.to_lowercase();
-                    let ext = lower.rsplit('.').next().unwrap_or("");
-                    let fname = util::file_name(&lower);
-                    match kind {
-                        0 if DOC_EXT.contains(&ext) => {
-                            changed.insert(lower.clone());
-                            dirs.insert(util::parent_dir(&lower).to_string());
+                let tally = |cutoff: i64| -> (HashSet<String>, usize, HashSet<String>, HashSet<String>) {
+                    let mut changed = HashSet::new();
+                    let mut renamed = 0usize;
+                    let mut notes = HashSet::new();
+                    let mut dirs = HashSet::new();
+                    for (t, p, kind) in &win.events {
+                        if *t < cutoff {
+                            continue;
                         }
-                        1 => {
-                            renamed += 1;
-                            dirs.insert(util::parent_dir(&lower).to_string());
+                        let lower = p.to_lowercase();
+                        let ext = lower.rsplit('.').next().unwrap_or("");
+                        let fname = util::file_name(&lower);
+                        match kind {
+                            0 if DOC_EXT.contains(&ext) => {
+                                changed.insert(lower.clone());
+                                dirs.insert(util::parent_dir(&lower).to_string());
+                            }
+                            1 => {
+                                renamed += 1;
+                                dirs.insert(util::parent_dir(&lower).to_string());
+                            }
+                            2 if (ext == "txt" || ext == "html" || ext == "hta") && NOTE_HINTS.iter().any(|h| fname.contains(h)) => {
+                                notes.insert(util::parent_dir(&lower).to_string());
+                            }
+                            _ => {}
                         }
-                        2 if (ext == "txt" || ext == "html" || ext == "hta") && NOTE_HINTS.iter().any(|h| fname.contains(h)) => {
-                            notes.insert(util::parent_dir(&lower).to_string());
-                        }
-                        _ => {}
                     }
-                }
-                let hit = (changed.len() >= 60 && dirs.len() >= 3) || renamed >= 20 || notes.len() >= 3;
+                    (changed, renamed, notes, dirs)
+                };
+                let (changed_fast, renamed_fast, notes_fast, dirs_fast) = tally(now - 10_000);
+                let fast_hit = (changed_fast.len() >= 60 && dirs_fast.len() >= 3) || renamed_fast >= 20 || notes_fast.len() >= 3;
+                let (hit, changed, renamed, notes, dirs) = if fast_hit {
+                    (true, changed_fast, renamed_fast, notes_fast, dirs_fast)
+                } else {
+                    let (cs, rs, ns, ds) = tally(now - 60_000);
+                    let slow_hit = (cs.len() >= 120 && ds.len() >= 4) || (rs >= 40 && ds.len() >= 2) || ns.len() >= 3;
+                    (slow_hit, cs, rs, ns, ds)
+                };
                 if hit && now - win.last_alert > 60_000 {
                     win.last_alert = now;
                     let samples: Vec<String> = changed.iter().take(5).map(|s| util::redact(s)).collect();
@@ -161,6 +187,8 @@ pub fn start(on_alert: impl Fn() + Send + Sync + 'static) -> Watch {
                     on_alert();
                 }
             }
+            // Remove handle before closing so `Watch::stop` never cancels a closed/reused handle.
+            handles.lock().retain(|&x| x != h.0 as isize);
             unsafe {
                 let _ = CloseHandle(h);
             }

@@ -106,7 +106,14 @@ pub fn command_line(pid: u32) -> Option<String> {
         if us.buffer.is_null() || us.length == 0 {
             return Some(String::new());
         }
-        let s = std::slice::from_raw_parts(us.buffer, us.length as usize / 2);
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + buf.len();
+        let str_start = us.buffer as usize;
+        let str_len = us.length as usize;
+        if str_start < buf_start || str_start.saturating_add(str_len) > buf_end || str_start % 2 != 0 {
+            return None;
+        }
+        let s = std::slice::from_raw_parts(us.buffer, str_len / 2);
         Some(String::from_utf16_lossy(s))
     }
 }

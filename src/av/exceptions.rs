@@ -41,12 +41,16 @@ impl Exception {
 }
 
 fn file() -> std::path::PathBuf {
+    util::data_dir().join("exceptions.dat")
+}
+
+fn legacy_file() -> std::path::PathBuf {
     util::data_dir().join("exceptions.json")
 }
 
-pub fn load() -> Vec<Exception> {
+fn parse_exceptions(bytes: &[u8]) -> Vec<Exception> {
     let mut out = Vec::new();
-    if let Some(arr) = std::fs::read(file()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.as_array().cloned()) {
+    if let Some(arr) = serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|v| v.as_array().cloned()) {
         for v in arr {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
             out.push(Exception {
@@ -64,6 +68,38 @@ pub fn load() -> Vec<Exception> {
     out
 }
 
+/// Loads DPAPI-sealed user exceptions. A legacy plaintext `exceptions.json` is migrated once into
+/// `exceptions.dat` only when no sealed file exists yet; tampering is ignored and audited.
+pub fn load() -> Vec<Exception> {
+    let sealed_path = file();
+    let legacy_path = legacy_file();
+    if let Ok(raw) = std::fs::read(&sealed_path) {
+        if legacy_path.exists() {
+            // Unexpected legacy file alongside an existing sealed store: ignore and clean up.
+            let _ = std::fs::remove_file(&legacy_path);
+            super::quarantine::audit("CONFIG_TAMPERED", "Unexpected legacy exceptions.json found alongside sealed exceptions.dat; removed");
+        }
+        return match util::open_cache("exceptions", &raw) {
+            Ok(bytes) => parse_exceptions(&bytes),
+            Err(tampered) => {
+                if tampered {
+                    super::quarantine::audit("CONFIG_TAMPERED", "exceptions.dat failed DPAPI verification; exceptions ignored");
+                }
+                Vec::new()
+            }
+        };
+    }
+    // One-time migration from legacy plaintext exceptions.json.
+    if let Ok(bytes) = std::fs::read(&legacy_path) {
+        let list = parse_exceptions(&bytes);
+        save(&list);
+        let _ = std::fs::remove_file(&legacy_path);
+        super::quarantine::audit("EXCEPTIONS_MIGRATED", &format!("Sealed {} exception(s) with DPAPI", list.len()));
+        return list;
+    }
+    Vec::new()
+}
+
 pub fn save(list: &[Exception]) {
     let arr: Vec<serde_json::Value> = list
         .iter()
@@ -74,10 +110,17 @@ pub fn save(list: &[Exception]) {
             })
         })
         .collect();
-    let _ = std::fs::write(file(), serde_json::Value::Array(arr).to_string());
+    let plain = serde_json::Value::Array(arr).to_string();
+    if let Ok(sealed) = util::seal_cache("exceptions", plain.as_bytes()) {
+        let _ = std::fs::write(file(), sealed);
+        let legacy = legacy_file();
+        if legacy.exists() {
+            let _ = std::fs::remove_file(legacy);
+        }
+    }
 }
 
-/// Moves the old "notVirus" list (paths) into exceptions once.
+/// Moves the old "notVirus" list (paths) into exceptions once and ensures a sealed store exists.
 pub fn migrate(old: &[String]) -> Vec<Exception> {
     let mut list = load();
     let now = util::now_ms();
@@ -88,7 +131,7 @@ pub fn migrate(old: &[String]) -> Vec<Exception> {
             changed = true;
         }
     }
-    if changed {
+    if changed || !file().exists() {
         save(&list);
     }
     list
@@ -111,4 +154,28 @@ pub fn remove(id: &str) {
     }
     list.retain(|e| e.id != id);
     save(&list);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exceptions_seal_roundtrip_and_tamper() {
+        let json = serde_json::json!([
+            {"id": "x1", "kind": "SuppressAlert", "scope": "c:\\app\\tool.exe", "sha256": "abc", "rule": null, "reason": "ok", "created": 100, "expires": null}
+        ]).to_string();
+        let sealed = util::seal_cache("exceptions", json.as_bytes()).expect("seal");
+        let plain = util::open_cache("exceptions", &sealed).expect("open");
+        let parsed = parse_exceptions(&plain);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].scope, r"c:\app\tool.exe");
+        assert!(parsed[0].matches(r"C:\APP\TOOL.EXE", Some("abc")));
+        assert!(!parsed[0].matches(r"C:\APP\TOOL.EXE", Some("different")));
+        // Tampered blob must fail authentication.
+        let mut bad = sealed;
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert_eq!(util::open_cache("exceptions", &bad), Err(true));
+    }
 }

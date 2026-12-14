@@ -1072,9 +1072,9 @@ impl Rusk {
                         "Scanning…".to_string()
                     } else {
                         match &mem {
-                            Some(m) if m.ok => format!("Scanned {}: {} regions, {} private executable ({} KB), {} RWX, {} PE image(s) in private memory, {} of {} threads outside modules, {} modules ({} untrusted, {} deleted){}", util::fmt_time(m.at_ms), m.regions, m.private_exec, m.private_exec_kb, m.rwx, m.pe_in_private.len(), m.unbacked_threads.len(), m.threads, m.modules, m.untrusted_modules.len(), m.deleted_modules.len(), if m.jit { " · JIT host: executable private memory is normal here" } else { "" }),
+                            Some(m) if m.ok => format!("Scanned {}: {} regions, {} private executable ({} KB), {} RWX, {} PE image(s) in private memory, {} of {} threads outside modules, {} modules ({} untrusted, {} deleted){}{}", util::fmt_time(m.at_ms), m.regions, m.private_exec, m.private_exec_kb, m.rwx, m.pe_in_private.len(), m.unbacked_threads.len(), m.threads, m.modules, m.untrusted_modules.len(), m.deleted_modules.len(), if m.hollowed_main { " · HOLLOWED MAIN IMAGE" } else { "" }, if m.jit { " · JIT host: executable private memory is normal here" } else { "" }),
                             Some(m) => format!("Not performed: {}", m.error),
-                            None => "Not performed (on request)".to_string(),
+                            None => "Not performed (auto for High / Critical, or on request)".to_string(),
                         }
                     },
                 ));

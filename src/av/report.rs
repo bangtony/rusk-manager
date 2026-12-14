@@ -93,7 +93,7 @@ pub fn export(s: &Shared, snap: Option<&Snapshot>) -> Result<String, String> {
     for (name, st, note) in &s.channels {
         md.push_str(&format!("- Event log {name}: {}{}\n", st.label(), if note.is_empty() { String::new() } else { format!(" ({note})") }));
     }
-    md.push_str(&format!("- Ransomware folder monitor: {}\n- Per-process GPU history: not collected\n- Memory: scanned on request only ({} process(es))\n- Running as administrator: {}\n", if s.ransom_on { "On" } else { "Off" }, s.mem.len(), if s.admin { "yes" } else { "no (some data needs elevation)" }));
+    md.push_str(&format!("- Ransomware folder monitor: {}\n- Per-process GPU history: not collected\n- Memory: scanned automatically for High / Critical processes and on request ({} process(es))\n- Running as administrator: {}\n", if s.ransom_on { "On" } else { "Off" }, s.mem.len(), if s.admin { "yes" } else { "no (some data needs elevation)" }));
     if !s.ransom_alerts.is_empty() {
         md.push_str("\n## Ransomware candidates\n\n");
         for a in &s.ransom_alerts {

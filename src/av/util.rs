@@ -264,8 +264,9 @@ pub fn command_target(cmd: &str) -> (String, Option<String>) {
             None => (stripped.to_string(), String::new()),
         }
     } else {
-        // Unquoted: the longest prefix ending in an executable extension.
-        let lower = cmd.to_lowercase();
+        // Unquoted: the earliest prefix ending in an executable extension.
+        // ASCII-only lowercasing preserves exact UTF-8 byte offsets for slicing `cmd`.
+        let lower = cmd.to_ascii_lowercase();
         let mut cut = None;
         for ext in [".exe", ".com", ".bat", ".cmd", ".scr", ".pif", ".dll", ".vbs", ".js", ".ps1", ".lnk", ".hta", ".cpl", ".msi", ".sys"] {
             let mut from = 0;
@@ -402,17 +403,183 @@ pub fn redact(s: &str) -> String {
 }
 
 fn replace_ci(s: &str, from: &str, to: &str) -> String {
-    let lower = s.to_lowercase();
-    let from_l = from.to_lowercase();
-    let mut out = String::new();
-    let mut i = 0;
-    while let Some(j) = lower[i..].find(&from_l) {
-        out.push_str(&s[i..i + j]);
-        out.push_str(to);
-        i += j + from_l.len();
+    if from.is_empty() {
+        return s.to_string();
     }
-    out.push_str(&s[i..]);
+    let needle: Vec<char> = from.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle.is_empty() {
+        return s.to_string();
+    }
+    let mut lowered: Vec<(char, usize, usize)> = Vec::with_capacity(s.len());
+    for (byte_idx, ch) in s.char_indices() {
+        let byte_end = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            lowered.push((lc, byte_idx, byte_end));
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut last_byte = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= lowered.len() {
+        if lowered[i..i + needle.len()].iter().zip(&needle).all(|((c, _, _), n)| c == n) {
+            let start_b = lowered[i].1;
+            let end_b = lowered[i + needle.len() - 1].2;
+            if start_b >= last_byte {
+                out.push_str(&s[last_byte..start_b]);
+                out.push_str(to);
+                last_byte = end_b;
+                i += needle.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&s[last_byte..]);
     out
+}
+
+/// Cryptographically secure random bytes via CNG; never silently returns zeros.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut b = vec![0u8; n];
+    unsafe {
+        BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok().map_err(|e| format!("RNG failed: {}", e.message()))?;
+    }
+    Ok(b)
+}
+
+/// Constant-time comparison for digests / MAC tags.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_HMAC_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    unsafe {
+        BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, Some(key), data, &mut out).ok().map_err(|e| format!("HMAC failed: {}", e.message()))?;
+    }
+    Ok(out)
+}
+
+pub fn sha256_bytes(data: &[u8]) -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    unsafe {
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out).ok().map_err(|e| format!("SHA-256 failed: {}", e.message()))?;
+    }
+    Ok(hex_encode(&out))
+}
+
+pub fn hex_encode(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hex_str = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(hex_str, 16).ok()?);
+    }
+    Some(out)
+}
+
+const CACHE_MAGIC: &[u8; 8] = b"RUSKC2\0\0";
+
+/// Seals a local cache blob with per-user DPAPI + purpose-bound entropy so casual tampering or
+/// corruption is detected (never silently trusted).
+pub fn seal_cache(purpose: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let entropy_bytes = format!("RuskManager-Cache-v2:{purpose}");
+    let input = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: entropy_bytes.len() as u32, pbData: entropy_bytes.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&input, PCWSTR::null(), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).map_err(|e| format!("DPAPI seal: {}", e.message()))?;
+        let mut blob = Vec::with_capacity(CACHE_MAGIC.len() + out.cbData as usize);
+        blob.extend_from_slice(CACHE_MAGIC);
+        blob.extend_from_slice(std::slice::from_raw_parts(out.pbData, out.cbData as usize));
+        let _ = LocalFree(HLOCAL(out.pbData as *mut core::ffi::c_void));
+        Ok(blob)
+    }
+}
+
+/// Opens a sealed local cache blob. Returns `Err(true)` if the file had the header but failed
+/// authentication (tampered / corrupted), `Err(false)` if it is legacy / unsealed.
+pub fn open_cache(purpose: &str, blob: &[u8]) -> Result<Vec<u8>, bool> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    if blob.len() <= CACHE_MAGIC.len() || &blob[..CACHE_MAGIC.len()] != CACHE_MAGIC {
+        return Err(false);
+    }
+    let body = &blob[CACHE_MAGIC.len()..];
+    let entropy_bytes = format!("RuskManager-Cache-v2:{purpose}");
+    let input = CRYPT_INTEGER_BLOB { cbData: body.len() as u32, pbData: body.as_ptr() as *mut u8 };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: entropy_bytes.len() as u32, pbData: entropy_bytes.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if CryptUnprotectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_err() {
+            return Err(true);
+        }
+        let plain = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(out.pbData as *mut core::ffi::c_void));
+        Ok(plain)
+    }
+}
+
+/// True if `path` (or any existing component if `check_parents` is true) is a reparse point / symlink.
+pub fn is_reparse_point(path: &std::path::Path, check_parents: bool) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES};
+    let check_one = |p: &std::path::Path| -> bool {
+        let w = to_wide_null(&p.to_string_lossy());
+        let attr = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+        attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    };
+    if check_one(path) {
+        return true;
+    }
+    if check_parents {
+        let mut cur = path.parent();
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() || p.to_string_lossy().len() <= 3 {
+                break;
+            }
+            if check_one(p) {
+                return true;
+            }
+            cur = p.parent();
+        }
+    }
+    false
+}
+
+/// Resolves the canonical final Win32 path of an open file handle (defeats symlink/junction aliasing).
+pub fn final_path(h: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(h, &mut buf, FILE_NAME_NORMALIZED) };
+    if n == 0 || n as usize >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    Some(s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).or_else(|| s.strip_prefix(r"\\?\").map(String::from)).unwrap_or(s))
+}
+
+/// Absolute path to a built-in executable under System32 (never relies on PATH / CWD).
+pub fn system_exe(rel: &str) -> String {
+    format!(r"{}\{}", dirs().system32, rel)
 }
 
 /// Data directory of Rusk Manager (%LOCALAPPDATA%\Rusk Manager[_instance]).
@@ -437,5 +604,48 @@ pub fn is_admin() -> bool {
         let ok = GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
         let _ = CloseHandle(token);
         ok && e.TokenIsElevated != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_safe_replace_ci_and_command_target() {
+        // 'İ' (U+0130, 2 UTF-8 bytes) lowercases to "i\u{307}" (3 UTF-8 bytes): old code panicked here.
+        let s = r"C:\Users\İvan\Alice\file.txt";
+        assert_eq!(replace_ci(s, "alice", "%USER%"), r"C:\Users\İvan\%USER%\file.txt");
+        assert_eq!(replace_ci("İstanbul", "İSTANBUL", "OK"), "OK");
+        let (exe, _) = command_target(r"C:\Users\İvan\App\tool.exe --flag");
+        assert_eq!(exe, r"C:\Users\İvan\App\tool.exe");
+    }
+
+    #[test]
+    fn cache_seal_and_tamper_detection() {
+        let plain = br#"{"test":123}"#;
+        let sealed = seal_cache("unit-test", plain).expect("seal_cache");
+        assert_eq!(open_cache("unit-test", &sealed), Ok(plain.to_vec()));
+        // Wrong purpose must fail authentication.
+        assert_eq!(open_cache("other-purpose", &sealed), Err(true));
+        // Flipping a byte in the DPAPI blob must fail authentication.
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert_eq!(open_cache("unit-test", &tampered), Err(true));
+        // Legacy plaintext is rejected as unsealed (Err(false)).
+        assert_eq!(open_cache("unit-test", plain), Err(false));
+    }
+
+    #[test]
+    fn crypto_helpers() {
+        assert!(ct_eq(b"abcdef", b"abcdef"));
+        assert!(!ct_eq(b"abcdef", b"abcdeg"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert_eq!(hex_decode("0a1bff"), Some(vec![0x0a, 0x1b, 0xff]));
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("zz"), None);
+        let h = sha256_bytes(b"hello").unwrap();
+        assert_eq!(h, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     }
 }

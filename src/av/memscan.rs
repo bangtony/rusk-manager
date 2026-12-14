@@ -35,6 +35,7 @@ pub struct MemResult {
     pub rwx: usize,
     pub mapped_exec: usize,
     pub pe_in_private: Vec<String>,
+    pub hollowed_main: bool,
     pub threads: usize,
     pub unbacked_threads: Vec<String>,
     pub modules: usize,
@@ -60,6 +61,7 @@ pub fn scan(pid: u32, create: i64) -> MemResult {
     let mut mods = vec![HMODULE::default(); 4096];
     let mut needed = 0u32;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut main_base: usize = 0;
     unsafe {
         if EnumProcessModulesEx(h, mods.as_mut_ptr(), (mods.len() * std::mem::size_of::<HMODULE>()) as u32, &mut needed, LIST_MODULES_ALL).is_ok() {
             let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
@@ -70,9 +72,11 @@ pub fn scan(pid: u32, create: i64) -> MemResult {
             let mut main_dir = String::new();
             let mut main_signed = false;
             for (k, &m) in mods[..n].iter().enumerate() {
-                let _ = k;
                 let mut info = MODULEINFO::default();
                 if GetModuleInformation(h, m, &mut info, std::mem::size_of::<MODULEINFO>() as u32).is_ok() {
+                    if k == 0 {
+                        main_base = info.lpBaseOfDll as usize;
+                    }
                     ranges.push((info.lpBaseOfDll as usize, info.lpBaseOfDll as usize + info.SizeOfImage as usize));
                 }
                 let mut buf = vec![0u16; 1024];
@@ -99,6 +103,15 @@ pub fn scan(pid: u32, create: i64) -> MemResult {
             }
         }
     }
+    // Check whether the main executable's base was unmapped and replaced with private memory (process hollowing).
+    if main_base != 0 {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQueryEx(h, Some(main_base as *const c_void), &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+            if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE {
+                r.hollowed_main = true;
+            }
+        }
+    }
     // Memory regions.
     let mut addr: usize = 0;
     let exec_mask = PAGE_EXECUTE.0 | PAGE_EXECUTE_READ.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0;
@@ -120,13 +133,23 @@ pub fn scan(pid: u32, create: i64) -> MemResult {
                     if rwx {
                         r.rwx += 1;
                     }
-                    // A PE header at the start of private executable memory: manually mapped image.
-                    let mut head = [0u8; 0x200];
+                    // A PE header (or wiped-header PE remnants) at the start of private executable memory: manually mapped image.
+                    let mut head = [0u8; 0x1000];
                     let mut got = 0usize;
-                    if ReadProcessMemory(h, base as *const c_void, head.as_mut_ptr() as *mut c_void, head.len(), Some(&mut got)).is_ok() && got >= 0x40 && &head[..2] == b"MZ" {
-                        let lf = u32::from_le_bytes([head[0x3C], head[0x3D], head[0x3E], head[0x3F]]) as usize;
-                        if lf + 4 <= got && &head[lf..lf + 4] == b"PE\0\0" {
+                    if ReadProcessMemory(h, base as *const c_void, head.as_mut_ptr() as *mut c_void, head.len().min(size), Some(&mut got)).is_ok() && got >= 0x40 {
+                        let slice = &head[..got];
+                        let has_mz_pe = &slice[..2] == b"MZ" && {
+                            let lf = u32::from_le_bytes([slice[0x3C], slice[0x3D], slice[0x3E], slice[0x3F]]) as usize;
+                            lf + 4 <= got && &slice[lf..lf + 4] == b"PE\0\0"
+                        };
+                        let has_wiped_pe = !has_mz_pe && !r.jit && (
+                            slice.windows(38).any(|w| w == b"This program cannot be run in DOS mode")
+                            || [b".text\0\0\0".as_slice(), b".rdata\0\0", b".reloc\0\0", b".pdata\0\0"].iter().filter(|tag| slice.windows(8).any(|w| w == **tag)).count() >= 2
+                        );
+                        if has_mz_pe {
                             r.pe_in_private.push(format!("0x{base:X} ({} KB)", size / 1024));
+                        } else if has_wiped_pe {
+                            r.pe_in_private.push(format!("0x{base:X} ({} KB, wiped PE header)", size / 1024));
                         }
                     }
                 } else if mbi.Type == MEM_MAPPED {
@@ -168,6 +191,9 @@ pub fn scan(pid: u32, create: i64) -> MemResult {
     r.ok = true;
     // Signals.
     let jit = r.jit;
+    if r.hollowed_main {
+        r.signals.push(Signal::new("MEM_HOLLOWED_IMAGE", Family::Memory, 45, "Main executable base is backed by private memory instead of an image mapping (process hollowing)", format!("Image base 0x{main_base:X}")).t("T1055.012"));
+    }
     if !r.pe_in_private.is_empty() {
         r.signals.push(Signal::new("MEM_PE_IN_PRIVATE", Family::Memory, if jit { 20 } else { 45 }, "An executable image sits in private memory (manual mapping / hollowing)", r.pe_in_private.iter().take(4).cloned().collect::<Vec<_>>().join(", ")).t("T1055.002"));
     }

@@ -154,6 +154,9 @@ pub fn check() -> Result<Option<Release>, String> {
             a.iter()
                 .filter_map(|x| {
                     let name = x["name"].as_str()?.to_string();
+                    if name.contains(['\\', '/', '\0']) || name.contains("..") {
+                        return None;
+                    }
                     let lower = name.to_ascii_lowercase();
                     (lower == EXE_ASSET || (lower.ends_with(".dll") && !test_mode())).then(|| Asset { name, url: x["browser_download_url"].as_str().unwrap_or_default().to_string(), size: x["size"].as_u64().unwrap_or(0) })
                 })
@@ -195,8 +198,19 @@ pub fn download(release: &Release, mut progress: impl FnMut(f32)) -> Result<(), 
     for asset in &release.assets {
         let staged = with_suffix(&target_for(asset, &exe), ".new");
         let (host, path) = split_url(&asset.url).ok_or("Bad download address")?;
-        let mut data = Vec::with_capacity(asset.size as usize);
+        let host_l = host.to_ascii_lowercase();
+        if host_l != "github.com" && !host_l.ends_with(".githubusercontent.com") {
+            return Err("Refused download from unexpected host".into());
+        }
+        const MAX_ASSET: u64 = 256 * 1024 * 1024;
+        if asset.size > MAX_ASSET {
+            return Err(format!("{} exceeds maximum update size", asset.name));
+        }
+        let mut data = Vec::with_capacity((asset.size as usize).min(MAX_ASSET as usize));
         get(&host, &path, "application/octet-stream", |c, _| {
+            if data.len() as u64 + c.len() as u64 > MAX_ASSET {
+                return Err("Update download exceeded size limit".into());
+            }
             data.extend_from_slice(c);
             done += c.len() as u64;
             progress((done as f32 / total as f32).min(1.0));

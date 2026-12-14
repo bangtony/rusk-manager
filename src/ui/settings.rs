@@ -411,6 +411,7 @@ impl Rusk {
         self.set_interval(1000);
         self.collapsed.clear();
         self.apply_window_flags(window);
+        self.av.send(crate::av::engine::Request::Protection { notify: flag("notifyThreats"), auto_quarantine: flag("autoQuarantine") });
         cx.notify();
     }
 

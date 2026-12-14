@@ -819,12 +819,13 @@ fn judge(e: &mut Entry, own_exe: &str) {
     // Script hosts / LOLBins in the command.
     let tname = file_name(&tl).to_string();
     if ["powershell.exe", "pwsh.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe", "wscript.exe", "cscript.exe", "cmd.exe"].contains(&tname.as_str()) {
-        let c = e.command.to_lowercase();
-        let remote = c.contains("http:") || c.contains("https:") || c.contains("ftp:");
-        let enc = c.contains(" -enc") || c.contains("encodedcommand") || c.contains("frombase64string");
+        let c = super::procrules::normalize_cmd(&e.command);
+        let remote = c.contains("http:") || c.contains("https:") || c.contains("ftp:") || c.contains(r"\\");
+        let enc = c.contains(" -enc") || c.contains(" -ec ") || c.contains(" -e ") || c.contains("encodedcommand") || c.contains("frombase64string");
+        let dl_exec = (c.contains("downloadstring") || c.contains("invoke-webrequest") || c.contains("net.webclient")) && (c.contains("iex") || c.contains("invoke-expression"));
         let user = c.contains(r"\appdata\") || c.contains(r"\temp\") || c.contains(r"\users\public\") || c.contains(r"\programdata\") && !c.contains(r"\programdata\microsoft\");
-        if remote || enc || user {
-            signals.push(Signal::new("PERSIST_SCRIPT_HOST", Family::Behavior, 30, format!("Autostart runs {tname} with {}", if remote { "a remote address" } else if enc { "encoded commands" } else { "a script from a user folder" }), util::redact(&e.command.chars().take(300).collect::<String>())).t("T1059"));
+        if remote || enc || dl_exec || user {
+            signals.push(Signal::new("PERSIST_SCRIPT_HOST", Family::Behavior, 30, format!("Autostart runs {tname} with {}", if remote { "a remote address" } else if enc || dl_exec { "encoded / download-and-run commands" } else { "a script from a user folder" }), util::redact(&e.command.chars().take(300).collect::<String>())).t("T1059"));
         }
         if let Some(dll) = &e.extra_target {
             let dl = dll.to_lowercase();
@@ -905,14 +906,56 @@ fn judge(e: &mut Entry, own_exe: &str) {
 }
 
 fn baseline_file() -> std::path::PathBuf {
+    util::data_dir().join("persistence_baseline.dat")
+}
+
+fn legacy_baseline_file() -> std::path::PathBuf {
     util::data_dir().join("persistence_baseline.json")
+}
+
+fn save_baseline_raw(bytes: &[u8]) {
+    if let Ok(sealed) = util::seal_cache("persistence-baseline", bytes) {
+        let _ = std::fs::write(baseline_file(), sealed);
+        let legacy = legacy_baseline_file();
+        if legacy.exists() {
+            let _ = std::fs::remove_file(legacy);
+        }
+    }
+}
+
+fn load_baseline() -> Option<serde_json::Value> {
+    let sealed_path = baseline_file();
+    let legacy_path = legacy_baseline_file();
+    if let Ok(raw) = std::fs::read(&sealed_path) {
+        if legacy_path.exists() {
+            let _ = std::fs::remove_file(&legacy_path);
+            super::quarantine::audit("CONFIG_TAMPERED", "Unexpected legacy persistence_baseline.json alongside sealed .dat; removed");
+        }
+        return match util::open_cache("persistence-baseline", &raw) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(tampered) => {
+                if tampered {
+                    super::quarantine::audit("CONFIG_TAMPERED", "persistence_baseline.dat failed DPAPI verification; rebuilding baseline");
+                }
+                None
+            }
+        };
+    }
+    if let Ok(bytes) = std::fs::read(&legacy_path) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            save_baseline_raw(&bytes);
+            super::quarantine::audit("BASELINE_MIGRATED", "Sealed persistence baseline with DPAPI");
+            return Some(v);
+        }
+    }
+    None
 }
 
 pub fn reset_baseline(entries: &[Entry]) {
     let now = util::now_ms();
     let map: serde_json::Map<String, serde_json::Value> = entries.iter().map(|e| (e.id.clone(), serde_json::json!([e.fingerprint(), e.first_seen_ms.max(now), e.kind, e.name]))).collect();
     let v = serde_json::json!({ "created": now, "note": "First snapshot: not necessarily clean", "entries": map });
-    let _ = std::fs::write(baseline_file(), v.to_string());
+    save_baseline_raw(v.to_string().as_bytes());
 }
 
 /// Full inventory (COM must be initialized on this thread).
@@ -946,7 +989,7 @@ pub fn scan() -> Inventory {
     }
     // Baseline / diff.
     let now = util::now_ms();
-    let base = std::fs::read(baseline_file()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let base = load_baseline();
     let mut removed = Vec::new();
     let baseline_ms;
     match &base {
@@ -989,12 +1032,90 @@ pub fn scan() -> Inventory {
     Inventory { entries, removed, sources: src, baseline_ms, scanned_ms: now }
 }
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Restricts registry removals (especially via elevated CLI) to known persistence / policy keys.
+pub(crate) fn allowed_reg_removal(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.contains("..") {
+        return false;
+    }
+    let p = path.trim_matches('\\').to_ascii_lowercase();
+    const EXACT: [&str; 10] = [
+        r"software\microsoft\windows\currentversion\run",
+        r"software\microsoft\windows\currentversion\runonce",
+        r"software\microsoft\windows\currentversion\policies\explorer\run",
+        r"software\microsoft\windows nt\currentversion\windows",
+        r"software\microsoft\windows\currentversion\runonceex",
+        r"software\microsoft\windows\currentversion\runservices",
+        r"software\microsoft\windows\currentversion\runservicesonce",
+        r"software\policies\google\chrome\extensioninstallforcelist",
+        r"software\policies\microsoft\edge\extensioninstallforcelist",
+        r"software\microsoft\windows\currentversion\internet settings",
+    ];
+    if EXACT.contains(&p.as_str()) {
+        return true;
+    }
+    const PREFIXES: [&str; 2] = [
+        r"software\microsoft\windows nt\currentversion\image file execution options\",
+        r"software\microsoft\windows nt\currentversion\silentprocessexit\",
+    ];
+    PREFIXES.iter().any(|pre| p.starts_with(pre) && p.len() > pre.len() && !p[pre.len()..].contains('\\'))
+}
+
+pub(crate) fn valid_service_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && name != "." && name != ".." && !name.contains(['\\', '/', '\0'])
+}
+
+pub(crate) fn valid_task_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 512 && !name.starts_with(['/', '-']) && !name.contains(['\0', '\r', '\n'])
+}
+
+/// Runs `Remove-MpPreference` or `Add-MpPreference` via an environment variable (zero shell/quote
+/// interpolation — immune to ASCII and Unicode curly-quote PowerShell injection).
+fn run_mp_preference(cmdlet: &str, kind: &str, value: &str) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    let param = match kind {
+        "Paths" => "-ExclusionPath",
+        "Processes" => "-ExclusionProcess",
+        "Extensions" => "-ExclusionExtension",
+        "IpAddresses" => "-ExclusionIpAddress",
+        _ => return Err(format!("Unknown Defender exclusion type: {kind}")),
+    };
+    if value.is_empty() || value.contains('\0') {
+        return Err("Invalid Defender exclusion value".into());
+    }
+    let ps = util::system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    let script = format!("{cmdlet} {param} $env:RUSK_DEFENDER_VALUE");
+    std::process::Command::new(ps)
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("RUSK_DEFENDER_VALUE", value)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| e.to_string())
+}
+
+fn run_schtasks(name: &str, enable: bool) -> Result<std::process::Output, String> {
+    use std::os::windows::process::CommandExt;
+    if !valid_task_name(name) {
+        return Err("Invalid scheduled task name".into());
+    }
+    let exe = util::system_exe("schtasks.exe");
+    std::process::Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/Change", "/TN", name, if enable { "/ENABLE" } else { "/DISABLE" }])
+        .output()
+        .map_err(|e| e.to_string())
+}
+
 /// Removes / disables one entry (backup of the value is returned for the audit log).
 pub fn remove(e: &Entry) -> Result<String, String> {
     use windows::Win32::System::Registry::{RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD};
     match &e.removal {
         Removal::None => Err("This entry can't be removed from here".into()),
         Removal::RegValue { root, path, name, view } => unsafe {
+            if !allowed_reg_removal(path) {
+                return Err("Refused: registry path is outside allowed persistence keys".into());
+            }
             let w = to_wide_null(path);
             let mut h = HKEY::default();
             let access = KEY_SET_VALUE | if *view == 32 { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
@@ -1012,6 +1133,9 @@ pub fn remove(e: &Entry) -> Result<String, String> {
             super::quarantine::quarantine_file(p, &["PERSISTENCE_REMOVED".into()], "Startup item removed").map(|id| format!("Moved {p} to quarantine ({id})"))
         }
         Removal::Service(name) => unsafe {
+            if !valid_service_name(name) {
+                return Err("Invalid service name".into());
+            }
             let path = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
             let w = to_wide_null(&path);
             let mut h = HKEY::default();
@@ -1025,18 +1149,11 @@ pub fn remove(e: &Entry) -> Result<String, String> {
             if r.is_err() { Err("Could not disable the service".into()) } else { Ok(format!("Service {name} set to Disabled (Start = 4)")) }
         },
         Removal::DefenderExclusion(kind, v) => {
-            let param = match kind.as_str() {
-                "Paths" => "-ExclusionPath",
-                "Processes" => "-ExclusionProcess",
-                "Extensions" => "-ExclusionExtension",
-                _ => "-ExclusionIpAddress",
-            };
-            let script = format!("Remove-MpPreference {param} '{}'", v.replace('\'', "''"));
-            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| e.to_string())?;
+            let out = run_mp_preference("Remove-MpPreference", kind, v)?;
             if out.status.success() { Ok(format!("Defender exclusion removed: {kind} {v}")) } else { Err(format!("Could not remove the exclusion: {}", String::from_utf8_lossy(&out.stderr).trim())) }
         }
         Removal::Task(name) => {
-            let out = std::process::Command::new("schtasks.exe").args(["/Change", "/TN", name, "/DISABLE"]).output().map_err(|e| e.to_string())?;
+            let out = run_schtasks(name, false)?;
             if out.status.success() { Ok(format!("Scheduled task {name} disabled")) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
         }
     }
@@ -1090,6 +1207,9 @@ pub fn backup_and_remove(v: &serde_json::Value) -> Result<(serde_json::Value, Op
         }
         "service" => {
             let name = s("name");
+            if !valid_service_name(&name) {
+                return Err("Invalid service name".into());
+            }
             let start = open_key(HKEY_LOCAL_MACHINE, &format!(r"SYSTEM\CurrentControlSet\Services\{name}"), 64).and_then(|k| value(&k, "Start")).unwrap_or_else(|| "2".into());
             remove(&mk(Removal::Service(name.clone())))?;
             Ok((serde_json::json!({"kind": "service", "name": name, "start": start, "label": label}), None))
@@ -1101,6 +1221,12 @@ pub fn backup_and_remove(v: &serde_json::Value) -> Result<(serde_json::Value, Op
         }
         "file" => {
             let p = s("path");
+            if util::is_reparse_point(std::path::Path::new(&p), true) {
+                return Err("Refused: startup file path contains a symbolic link / reparse point".into());
+            }
+            if let Some(why) = super::quarantine::protected(&p) {
+                return Err(format!("Refused: {why}"));
+            }
             let data = std::fs::read(&p).map_err(|e| e.to_string())?;
             std::fs::remove_file(&p).map_err(|e| e.to_string())?;
             Ok((serde_json::json!({"kind": "file", "path": p, "label": label}), Some((p, data))))
@@ -1121,10 +1247,13 @@ pub fn restore_backup(b: &serde_json::Value) -> Result<(), String> {
     let n = |k: &str| b.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
     match s("kind").as_str() {
         "reg" => unsafe {
-            let path = to_wide_null(&s("path"));
+            let reg_path = s("path");
+            if !allowed_reg_removal(&reg_path) {
+                return Err("Refused: registry path is outside allowed persistence keys".into());
+            }
+            let path = to_wide_null(&reg_path);
             let name = to_wide_null(&s("name"));
-            let hex = s("data");
-            let data: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+            let data = util::hex_decode(&s("data")).ok_or("Corrupted registry backup data")?;
             let mut h = HKEY::default();
             let access = KEY_SET_VALUE | if n("view") == 32 { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
             RegCreateKeyExW(hk(n("root") as u8), PCWSTR(path.as_ptr()), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, access, None, &mut h, None).ok().map_err(|e| e.message())?;
@@ -1133,7 +1262,11 @@ pub fn restore_backup(b: &serde_json::Value) -> Result<(), String> {
             r.ok().map_err(|e| e.message())
         },
         "service" => unsafe {
-            let path = to_wide_null(&format!(r"SYSTEM\CurrentControlSet\Services\{}", s("name")));
+            let name = s("name");
+            if !valid_service_name(&name) {
+                return Err("Invalid service name".into());
+            }
+            let path = to_wide_null(&format!(r"SYSTEM\CurrentControlSet\Services\{name}"));
             let mut h = HKEY::default();
             RegCreateKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY, None, &mut h, None).ok().map_err(|e| e.message())?;
             let v: u32 = s("start").parse().unwrap_or(2);
@@ -1142,20 +1275,37 @@ pub fn restore_backup(b: &serde_json::Value) -> Result<(), String> {
             r.ok().map_err(|e| e.message())
         },
         "task" => {
-            let out = std::process::Command::new("schtasks.exe").args(["/Change", "/TN", &s("name"), "/ENABLE"]).output().map_err(|e| e.to_string())?;
+            let out = run_schtasks(&s("name"), true)?;
             if out.status.success() { Ok(()) } else { Err("schtasks failed".into()) }
         }
         "defender" => {
-            let param = match s("type").as_str() {
-                "Paths" => "-ExclusionPath",
-                "Processes" => "-ExclusionProcess",
-                "Extensions" => "-ExclusionExtension",
-                _ => "-ExclusionIpAddress",
-            };
-            let script = format!("Add-MpPreference {param} '{}'", s("value").replace('\'', "''"));
-            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| e.to_string())?;
+            let out = run_mp_preference("Add-MpPreference", &s("type"), &s("value"))?;
             if out.status.success() { Ok(()) } else { Err("Add-MpPreference failed".into()) }
         }
         _ => Ok(()), // startup files come back from the container
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_validators() {
+        assert!(allowed_reg_removal(r"Software\Microsoft\Windows\CurrentVersion\Run"));
+        assert!(allowed_reg_removal(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\evil.exe"));
+        assert!(!allowed_reg_removal(r"SYSTEM\CurrentControlSet\Control\Lsa"));
+        assert!(!allowed_reg_removal(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\..\Lsa"));
+        assert!(!allowed_reg_removal(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\a\b"));
+
+        assert!(valid_service_name("MyService_1"));
+        assert!(!valid_service_name(r"..\..\Control\Lsa"));
+        assert!(!valid_service_name("foo/bar"));
+        assert!(!valid_service_name(""));
+
+        assert!(valid_task_name(r"\Microsoft\Windows\MyTask"));
+        assert!(!valid_task_name("/F"));
+        assert!(!valid_task_name("-flag"));
+        assert!(!valid_task_name("bad\nname"));
     }
 }

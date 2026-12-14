@@ -85,6 +85,9 @@ pub fn parse(data: &[u8], file_len: u64) -> Option<Pe> {
     let chars = u16_at(data, coff + 18)?;
     let opt = coff + 20;
     let magic = u16_at(data, opt)?;
+    if magic != 0x10b && magic != 0x20b {
+        return None;
+    }
     let is64 = magic == 0x20b;
     let entry = u32_at(data, opt + 16)?;
     let subsystem = u16_at(data, opt + 68)?;
@@ -112,19 +115,22 @@ pub fn parse(data: &[u8], file_len: u64) -> Option<Pe> {
     }
     for sec in &mut pe.sections {
         let a = sec.raw_ptr as usize;
-        let b = (a + sec.raw_size as usize).min(data.len());
+        let b = a.saturating_add(sec.raw_size as usize).min(data.len());
         if a < b {
             sec.entropy = entropy(&data[a..b]);
         }
     }
     let (cert_off, cert_size) = dir(4);
     pe.has_cert_dir = cert_off != 0 && cert_size != 0;
-    let end = if pe.has_cert_dir { (cert_off as u64).max(max_end) } else { max_end };
-    pe.overlay = file_len.saturating_sub(end + if pe.has_cert_dir { cert_size as u64 } else { 0 });
+    let cert_end = if pe.has_cert_dir { (cert_off as u64).saturating_add(cert_size as u64) } else { 0 };
+    pe.overlay = file_len.saturating_sub(max_end.max(cert_end));
     pe.dotnet = dir(14).0 != 0;
     // Imports.
     let rva_to_off = |rva: u32| -> Option<usize> {
-        pe.sections.iter().find(|s| rva >= s.vaddr && rva < s.vaddr + s.vsize.max(s.raw_size)).map(|s| (rva - s.vaddr + s.raw_ptr) as usize)
+        pe.sections.iter().find(|s| {
+            let span = s.vsize.max(s.raw_size);
+            rva >= s.vaddr && (rva - s.vaddr) < span
+        }).and_then(|s| (rva - s.vaddr).checked_add(s.raw_ptr).map(|o| o as usize))
     };
     let (imp_rva, _) = dir(1);
     if imp_rva != 0 {
@@ -164,4 +170,21 @@ pub fn parse(data: &[u8], file_len: u64) -> Option<Pe> {
         }
     }
     Some(pe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_pe_never_panics() {
+        assert!(parse(b"not a pe", 8).is_none());
+        // Valid MZ + PE\0\0 but bogus optional header magic 0x9999.
+        let mut buf = vec![0u8; 256];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x58..0x5A].copy_from_slice(&0x9999u16.to_le_bytes());
+        assert!(parse(&buf, 256).is_none());
+    }
 }

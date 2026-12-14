@@ -7,8 +7,39 @@ use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
 use super::persistence::{Entry, Removal};
 use crate::win32::fs::to_wide_null;
 
-fn quote(a: &str) -> String {
-    format!("\"{}\"", a.replace('"', ""))
+/// Quotes one argument according to Windows `CommandLineToArgvW` rules (handles embedded quotes
+/// and trailing backslashes cleanly).
+pub(crate) fn quote(a: &str) -> String {
+    if !a.is_empty() && !a.chars().any(|c| c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\r') {
+        return a.to_string();
+    }
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in a.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 pub fn run(args: &[&str]) -> Result<(), String> {
@@ -71,7 +102,12 @@ pub fn cli(args: &[String]) -> Option<i32> {
         "--av-disable-service" => super::persistence::remove(&mk("Service", Removal::Service(a(1)))).map(|_| ()),
         "--av-remove-exclusion" => super::persistence::remove(&mk("Defender exclusion", Removal::DefenderExclusion(a(1), a(2)))).map(|_| ()),
         "--av-disable-task" => super::persistence::remove(&mk("Task", Removal::Task(a(1)))).map(|_| ()),
-        "--av-qjob" => return Some(super::quarantine::run_job(&a(1))),
+        "--av-qjob" => {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            return Some(super::quarantine::run_job(&a(1), &a(2), &a(3)));
+        }
         "--av-quarantine" => {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -81,4 +117,18 @@ pub fn cli(args: &[String]) -> Option<i32> {
         _ => return None,
     };
     Some(if r.is_ok() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_handles_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote("simple"), "simple");
+        assert_eq!(quote(r"C:\Program Files\App\"), r#""C:\Program Files\App\\""#);
+        assert_eq!(quote(r#"a "b" c"#), r#""a \"b\" c""#);
+        assert_eq!(quote(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote(""), "\"\"");
+    }
 }

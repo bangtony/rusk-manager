@@ -139,10 +139,22 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn iso_ms(s: &str) -> i64 {
-    // 2026-12-14T01:12:54.1234567Z
+    // 2026-12-14T01:12:54.1234567Z or 2026-12-14T01:12:54Z
     let p = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
     let (y, mo, d, h, mi, se) = (p(0, 4), p(5, 7), p(8, 10), p(11, 13), p(14, 16), p(17, 19));
-    let ms = s.get(20..23).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+    let ms = s
+        .get(19..)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map(|frac| {
+            let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+            match digits.len() {
+                1 => digits.parse::<i64>().unwrap_or(0) * 100,
+                2 => digits.parse::<i64>().unwrap_or(0) * 10,
+                3 => digits.parse::<i64>().unwrap_or(0),
+                _ => 0,
+            }
+        })
+        .unwrap_or(0);
     // Days from civil (Howard Hinnant).
     let y2 = if mo <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -175,14 +187,15 @@ fn parse_xml(xml: &str) -> RawEvent {
         let Some(ne) = rest[1..].find(q) else { break };
         let name = rest[1..1 + ne].to_string();
         let after = &rest[1 + ne + 1..];
-        if after.starts_with("/>") {
+        let Some(gt) = after.find('>') else { break };
+        if after[..gt].trim_end().ends_with('/') {
             data.push((name, String::new()));
+            rest = &after[gt + 1..];
             continue;
         }
-        let Some(gt) = after.find('>') else { break };
-        let Some(end) = after.find("</Data>") else { break };
+        let Some(end) = after[gt + 1..].find("</Data>").map(|j| gt + 1 + j) else { break };
         data.push((name, unescape(&after[gt + 1..end])));
-        rest = &after[end..];
+        rest = &after[end + 7..];
     }
     RawEvent { id, record, time_ms, data }
 }
@@ -210,7 +223,8 @@ fn read_channel(channel: &str, query: &str, after: Option<u64>, max: usize) -> R
             if EvtNext(rs, &mut handles, 1000, 0, &mut got).is_err() || got == 0 {
                 break;
             }
-            for &h in &handles[..got as usize] {
+            let batch = &handles[..got as usize];
+            for (idx, &h) in batch.iter().enumerate() {
                 let eh = EVT_HANDLE(h);
                 let mut used = 0u32;
                 let mut props = 0u32;
@@ -231,6 +245,9 @@ fn read_channel(channel: &str, query: &str, after: Option<u64>, max: usize) -> R
                 }
                 if after.is_some_and(|a| ev.record <= a) || out.len() >= max {
                     // Close the remaining handles of this batch.
+                    for &rem in &batch[idx + 1..] {
+                        let _ = EvtClose(EVT_HANDLE(rem));
+                    }
                     break 'outer;
                 }
                 out.push(ev);
@@ -272,4 +289,24 @@ fn to_event(source: &'static str, e: &RawEvent) -> Event {
         (_, id) => (format!("Event {id}"), String::new(), String::new()),
     };
     Event { at_ms: e.time_ms, source, kind, pid, text, image }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_ms_and_self_closing_xml_data() {
+        let t0 = iso_ms("2026-12-14T01:12:54Z");
+        assert_eq!(iso_ms("2026-12-14T01:12:54.5Z") - t0, 500);
+        assert_eq!(iso_ms("2026-12-14T01:12:54.05Z") - t0, 50);
+        assert_eq!(iso_ms("2026-12-14T01:12:54.1234567Z") - t0, 123);
+
+        let xml = r#"<Event><System><EventID>1</EventID><EventRecordID>42</EventRecordID><TimeCreated SystemTime='2026-12-14T01:12:54.5Z'/></System><EventData><Data Name='Empty' /><Data Name='Image'>C:\a.exe</Data></EventData></Event>"#;
+        let ev = parse_xml(xml);
+        assert_eq!(ev.id, 1);
+        assert_eq!(ev.record, 42);
+        assert_eq!(get(&ev.data, "Empty"), "");
+        assert_eq!(get(&ev.data, "Image"), r"C:\a.exe");
+    }
 }

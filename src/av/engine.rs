@@ -4,6 +4,7 @@
 //! thread; the thread runs below normal priority and does nothing between snapshots.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -33,6 +34,8 @@ pub enum Request {
     FileScan(Mode, Option<String>),
     CancelScan,
     MemoryScan(u32, i64),
+    /// Re-evaluates the latest snapshot (e.g. right after a memory scan completes).
+    Reassess,
     /// Quarantine with the options of the confirmation dialog.
     Quarantine { path: String, rules: Vec<String>, kill: Vec<u32>, remove: Vec<String>, block: bool },
     RemovePersistence(String),
@@ -129,12 +132,26 @@ pub fn start(ui: UnboundedSender<()>, old_not_virus: Vec<String>, ransom_on: boo
 type DiskFacts = HashMap<String, (u64, i64, super::procinfo2::VersionInfo, Option<String>)>;
 
 fn facts_file() -> std::path::PathBuf {
-    util::data_dir().join("facts_cache.json")
+    util::data_dir().join("facts_cache.dat")
 }
 
 fn load_facts() -> DiskFacts {
     let mut m = DiskFacts::new();
-    let Some(v) = std::fs::read(facts_file()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return m };
+    let legacy = util::data_dir().join("facts_cache.json");
+    if legacy.exists() {
+        let _ = std::fs::remove_file(legacy);
+    }
+    let Ok(raw) = std::fs::read(facts_file()) else { return m };
+    let bytes = match util::open_cache("facts-cache", &raw) {
+        Ok(b) => b,
+        Err(tampered) => {
+            if tampered {
+                quarantine::audit("CACHE_TAMPERED", "facts_cache.dat failed DPAPI verification; rebuilding");
+            }
+            return m;
+        }
+    };
+    let Some(v) = serde_json::from_slice::<serde_json::Value>(&bytes).ok() else { return m };
     for (k, e) in v.as_object().cloned().unwrap_or_default() {
         let s = |i: usize| e.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string();
         let ver = super::procinfo2::VersionInfo { original: s(2), product: s(3), company: s(4), description: s(5), internal: s(6) };
@@ -146,7 +163,10 @@ fn load_facts() -> DiskFacts {
 
 fn save_facts(m: &DiskFacts) {
     let obj: serde_json::Map<String, serde_json::Value> = m.iter().map(|(k, (sz, mt, v, sha))| (k.clone(), serde_json::json!([sz, mt, v.original, v.product, v.company, v.description, v.internal, sha]))).collect();
-    let _ = std::fs::write(facts_file(), serde_json::Value::Object(obj).to_string());
+    let plain = serde_json::Value::Object(obj).to_string();
+    if let Ok(sealed) = util::seal_cache("facts-cache", plain.as_bytes()) {
+        let _ = std::fs::write(facts_file(), sealed);
+    }
 }
 
 /// The window is closed: the engine works with longer intervals and smaller time budgets.
@@ -157,9 +177,12 @@ fn background() -> bool {
 struct Engine {
     notify: bool,
     auto_quarantine: bool,
-    /// Processes already announced, files already auto-quarantined (never twice).
-    announced: HashSet<(u32, i64)>,
+    /// Highest severity already announced per process, files already auto-quarantined (never twice),
+    /// and processes already auto-memory-scanned (pruned as processes exit).
+    announced: HashMap<(u32, i64), super::model::Severity>,
     auto_done: HashSet<String>,
+    auto_mem_done: HashSet<(u32, i64)>,
+    auto_mem_busy: Arc<AtomicBool>,
     disk_facts: DiskFacts,
     disk_dirty: bool,
     shared: Arc<Mutex<Shared>>,
@@ -191,8 +214,10 @@ fn run(rx: Receiver<Request>, tx: Sender<Request>, shared: Arc<Mutex<Shared>>, o
     let mut e = Engine {
         notify: true,
         auto_quarantine: true,
-        announced: HashSet::new(),
+        announced: HashMap::new(),
         auto_done: HashSet::new(),
+        auto_mem_done: HashSet::new(),
+        auto_mem_busy: Arc::new(AtomicBool::new(false)),
         disk_facts: load_facts(),
         disk_dirty: false,
         shared: shared.clone(),
@@ -253,33 +278,39 @@ fn run(rx: Receiver<Request>, tx: Sender<Request>, shared: Arc<Mutex<Shared>>, o
     }
 }
 
-/// Runs a quarantine job: directly when elevated (or for the user store), otherwise in an
-/// elevated helper (one UAC prompt). If elevation is refused, a quarantine falls back to the
-/// per-user store (same encryption, user-only ACL).
+/// Runs a quarantine job: directly in-process when elevated (or for the user store), otherwise in
+/// an elevated helper (one UAC prompt). The job payload is authenticated by its SHA-256 passed in
+/// the elevated argv (defeating `%TEMP%` TOCTOU tampering), and the result is written inside the
+/// admin-only Machine quarantine store (defeating symlink EoP). If elevation is refused, a
+/// quarantine falls back to the per-user store (same encryption, user-only ACL).
 fn q_job(mut job: serde_json::Value) -> Result<String, String> {
     let machine = job.get("store").and_then(|x| x.as_str()) == Some("Machine");
-    let direct = |job: &serde_json::Value| -> Result<String, String> {
-        let file = std::env::temp_dir().join(format!("rusk-qjob-{}.json", util::now_ms()));
-        std::fs::write(&file, job.to_string()).map_err(|e| e.to_string())?;
-        let f = file.to_string_lossy().to_string();
-        quarantine::run_job(&f);
-        let r = read_result(&f);
-        let _ = std::fs::remove_file(&file);
-        r
-    };
     if !machine || util::is_admin() {
-        return direct(&job);
+        return quarantine::run_job_value(&job);
     }
-    let file = std::env::temp_dir().join(format!("rusk-qjob-{}.json", util::now_ms()));
-    std::fs::write(&file, job.to_string()).map_err(|e| e.to_string())?;
+    let job_id = util::hex_encode(&util::random_bytes(16)?);
+    let jobs_dir = util::data_dir().join("jobs");
+    std::fs::create_dir_all(&jobs_dir).map_err(|e| e.to_string())?;
+    let file = jobs_dir.join(format!("{job_id}.json"));
+    if util::is_reparse_point(&file, true) {
+        return Err("Refused: job directory contains a symbolic link / reparse point".into());
+    }
+    let bytes = job.to_string().into_bytes();
+    let sha = util::sha256_bytes(&bytes)?;
+    {
+        use std::io::Write;
+        let mut h = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
+        h.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
     let f = file.to_string_lossy().to_string();
-    let r = match super::elevate::run(&["--av-qjob", &f]) {
-        Ok(()) | Err(_) if std::path::Path::new(&format!("{f}.result")).exists() => read_result(&f),
+    let res_path = quarantine::job_result_path(&job_id);
+    let r = match super::elevate::run(&["--av-qjob", &f, &sha, &job_id]) {
+        Ok(()) | Err(_) if res_path.as_ref().is_some_and(|p| p.exists()) => read_result(res_path.as_ref().unwrap()),
         Err(e) if job.get("op").and_then(|x| x.as_str()) == Some("quarantine") => {
             // No administrator rights: the per-user store still encrypts and locks the copy.
             quarantine::audit("QUARANTINE_USER_STORE", &e);
             job["store"] = serde_json::json!("User");
-            direct(&job)
+            quarantine::run_job_value(&job)
         }
         Err(e) => Err(e),
         Ok(()) => Err("The elevated helper gave no result".into()),
@@ -288,10 +319,9 @@ fn q_job(mut job: serde_json::Value) -> Result<String, String> {
     r
 }
 
-fn read_result(f: &str) -> Result<String, String> {
-    let p = format!("{f}.result");
-    let v = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    let _ = std::fs::remove_file(&p);
+fn read_result(p: &std::path::Path) -> Result<String, String> {
+    let v = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let _ = std::fs::remove_file(p);
     let v = v.ok_or("No result from the quarantine job")?;
     let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or_default().to_string();
     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) { Ok(msg) } else { Err(msg) }
@@ -310,19 +340,11 @@ impl Engine {
                     j.lock().progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            Request::MemoryScan(pid, create) => {
-                self.shared.lock().mem_running.insert((pid, create));
-                ping();
-                let shared = self.shared.clone();
-                let _ = std::thread::Builder::new().name("av-memscan".into()).spawn(move || {
-                    let r = super::memscan::scan(pid, create);
-                    quarantine::audit("MEMORY_SCAN", &format!("PID {pid}: {} signal(s){}", r.signals.len(), if r.ok { String::new() } else { format!(" — {}", r.error) }));
-                    let mut s = shared.lock();
-                    s.mem_running.remove(&(pid, create));
-                    s.mem.insert((pid, create), r);
-                    drop(s);
-                    ping();
-                });
+            Request::MemoryScan(pid, create) => self.spawn_memscan(pid, create, false),
+            Request::Reassess => {
+                if let Some(s) = self.snap.clone() {
+                    self.assess(&s);
+                }
             }
             Request::Quarantine { path, rules, kill, remove, block } => {
                 let removals: Vec<serde_json::Value> = {
@@ -420,6 +442,64 @@ impl Engine {
                     }
                     Err(err) => toast(&self.shared, err),
                 }
+            }
+        }
+    }
+
+    fn spawn_memscan(&self, pid: u32, create: i64, auto: bool) {
+        if auto && self.auto_mem_busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        {
+            let mut s = self.shared.lock();
+            if s.mem.contains_key(&(pid, create)) || !s.mem_running.insert((pid, create)) {
+                if auto {
+                    self.auto_mem_busy.store(false, Ordering::Release);
+                }
+                return;
+            }
+        }
+        if !auto {
+            ping();
+        }
+        let shared = self.shared.clone();
+        let tx = self.tx.clone();
+        let busy = self.auto_mem_busy.clone();
+        let res = std::thread::Builder::new().name(if auto { "av-auto-memscan" } else { "av-memscan" }.into()).spawn(move || {
+            struct BusyGuard(Option<Arc<AtomicBool>>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    if let Some(b) = &self.0 {
+                        b.store(false, Ordering::Release);
+                    }
+                }
+            }
+            let _guard = BusyGuard(auto.then_some(busy));
+            unsafe {
+                // Background mode: lowest CPU and I/O priority so games and foreground apps never feel it.
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+            let r = super::memscan::scan(pid, create);
+            let has_signals = !r.signals.is_empty();
+            // Manual scans are always audited; automatic scans write to disk only if memory signals were found.
+            if !auto || has_signals {
+                quarantine::audit(if auto { "AUTO_MEMORY_SCAN" } else { "MEMORY_SCAN" }, &format!("PID {pid}: {} signal(s){}", r.signals.len(), if r.ok { String::new() } else { format!(" — {}", r.error) }));
+            }
+            let mut s = shared.lock();
+            s.mem_running.remove(&(pid, create));
+            s.mem.insert((pid, create), r);
+            drop(s);
+            if !auto || has_signals {
+                let _ = tx.send(Request::Reassess);
+            } else {
+                ping();
+            }
+        });
+        if res.is_err() {
+            self.shared.lock().mem_running.remove(&(pid, create));
+            if auto {
+                self.auto_mem_busy.store(false, Ordering::Release);
             }
         }
     }
@@ -699,59 +779,89 @@ impl Engine {
     }
 
     /// New High / Critical processes: Critical ones are quarantined automatically (when enabled
-    /// and allowed), and both are announced with a Windows notification.
+    /// and allowed), High / Critical ones get a single background-priority memory scan to catch
+    /// injection / hollowing, and both are announced with a Windows notification.
     fn react(&mut self, snap: &Snapshot, found: &HashMap<(u32, i64), Finding>, suppressed: &HashSet<(u32, i64)>) -> Vec<(String, String)> {
         use super::model::Severity;
         let mut out = Vec::new();
         let live: HashSet<(u32, i64)> = snap.procs.iter().map(|p| (p.pid, p.create)).collect();
-        self.announced.retain(|k| live.contains(k));
+        self.announced.retain(|k, _| live.contains(k));
+        self.auto_mem_done.retain(|k| live.contains(k));
+        let mut auto_mem_candidate: Option<(u32, i64)> = None;
         for (key, f) in found {
-            if f.severity < Severity::High || suppressed.contains(key) || self.announced.contains(key) {
+            if f.severity < Severity::High || suppressed.contains(key) {
                 continue;
             }
             // Wait until the file facts are in (a first, partial look can over- or under-rate).
             if f.limitations.iter().any(|l| l.starts_with("File facts not collected")) {
                 continue;
             }
-            self.announced.insert(*key);
-            let reason = f.signals.first().map(|s| s.title.clone()).unwrap_or_default();
-            let mut action = String::new();
-            let critical = f.severity == Severity::Critical;
-            if critical && self.auto_quarantine && !f.path.is_empty() && !self.auto_done.contains(&f.path.to_lowercase()) {
-                self.auto_done.insert(f.path.to_lowercase());
-                match quarantine::protected(&f.path) {
-                    Some(why) => action = format!("Not quarantined automatically ({why})."),
-                    None => {
-                        let pids: Vec<u32> = snap.procs.iter().filter(|p| p.info.path.eq_ignore_ascii_case(&f.path)).map(|p| p.pid).collect();
-                        let removals: Vec<serde_json::Value> = self.shared.lock().persistence.as_ref().map(|inv| {
-                            let pl = f.path.to_lowercase();
-                            inv.entries.iter().filter(|e| e.removal != persistence::Removal::None && (e.target.to_lowercase() == pl || e.extra_target.as_ref().is_some_and(|t| t.to_lowercase() == pl))).map(persistence::removal_to_json).collect()
-                        }).unwrap_or_default();
-                        // No UAC prompt in the background: the protected store when elevated,
-                        // the user's own encrypted store otherwise.
-                        let store = if util::is_admin() { quarantine::Store::Machine } else { quarantine::Store::User };
-                        let rules: Vec<String> = f.rule_ids().iter().map(|r| r.to_string()).collect();
-                        match quarantine::execute(&f.path, &rules, "Automatic quarantine (Critical)", &pids, &removals, true, store) {
-                            Ok(_) => {
-                                action = format!("Quarantined automatically: {} process(es) ended, file encrypted{}.", pids.len(), if removals.is_empty() { String::new() } else { format!(", {} autostart entr{} removed", removals.len(), if removals.len() == 1 { "y" } else { "ies" }) });
-                                self.iocs = filescan::load_iocs();
+            let already = self.announced.get(key).copied();
+            let escalated = already.is_none_or(|prev| f.severity > prev);
+            let mut quarantined_now = false;
+            if escalated {
+                self.announced.insert(*key, f.severity);
+                let reason = f.signals.first().map(|s| s.title.clone()).unwrap_or_default();
+                let mut action = String::new();
+                let critical = f.severity == Severity::Critical;
+                if critical && self.auto_quarantine && !f.path.is_empty() && !self.auto_done.contains(&f.path.to_lowercase()) {
+                    let confirmed = f.assessment == super::model::Assessment::Malicious;
+                    let high_conf = f.confidence == super::model::Confidence::High;
+                    let signed_valid = self.facts.get(&f.path.to_lowercase()).is_some_and(|x| x.sig.verified());
+                    let disguised_signed = f.signals.iter().any(|s| matches!(s.rule_id, "PROC_RENAMED_SYSTEM_BINARY" | "PROC_SYSTEM_NAME_FOREIGN_SIGNER" | "PROC_SYSTEM_NAME_WRONG_PATH"));
+                    if !confirmed && (!high_conf || (signed_valid && !disguised_signed)) {
+                        action = if !high_conf {
+                            "Not quarantined automatically (confidence is not High — review recommended).".into()
+                        } else {
+                            "Not quarantined automatically (file has a valid digital signature — review recommended).".into()
+                        };
+                    } else {
+                        self.auto_done.insert(f.path.to_lowercase());
+                        match quarantine::protected(&f.path) {
+                            Some(why) => action = format!("Not quarantined automatically ({why})."),
+                            None => {
+                                let pids: Vec<u32> = snap.procs.iter().filter(|p| p.info.path.eq_ignore_ascii_case(&f.path)).map(|p| p.pid).collect();
+                                let removals: Vec<serde_json::Value> = self.shared.lock().persistence.as_ref().map(|inv| {
+                                    let pl = f.path.to_lowercase();
+                                    inv.entries.iter().filter(|e| e.removal != persistence::Removal::None && (e.target.to_lowercase() == pl || e.extra_target.as_ref().is_some_and(|t| t.to_lowercase() == pl))).map(persistence::removal_to_json).collect()
+                                }).unwrap_or_default();
+                                // No UAC prompt in the background: the protected store when elevated,
+                                // the user's own encrypted store otherwise.
+                                let store = if util::is_admin() { quarantine::Store::Machine } else { quarantine::Store::User };
+                                let rules: Vec<String> = f.rule_ids().iter().map(|r| r.to_string()).collect();
+                                match quarantine::execute(&f.path, &rules, "Automatic quarantine (Critical)", &pids, &removals, true, store) {
+                                    Ok(_) => {
+                                        quarantined_now = true;
+                                        action = format!("Quarantined automatically: {} process(es) ended, file encrypted{}.", pids.len(), if removals.is_empty() { String::new() } else { format!(", {} autostart entr{} removed", removals.len(), if removals.len() == 1 { "y" } else { "ies" }) });
+                                        self.iocs = filescan::load_iocs();
+                                    }
+                                    Err(e) => action = format!("Automatic quarantine failed: {e}"),
+                                }
+                                quarantine::audit("AUTO_QUARANTINE", &format!("{} score={} {}", util::redact(&f.path), f.score, action));
                             }
-                            Err(e) => action = format!("Automatic quarantine failed: {e}"),
                         }
-                        quarantine::audit("AUTO_QUARANTINE", &format!("{} score={} {}", util::redact(&f.path), f.score, action));
                     }
                 }
-            }
-            if self.notify || !action.is_empty() {
-                let title = format!("{} threat: {}", f.severity.label(), f.name);
-                let body = format!("PID {} · score {} · {}
+                if self.notify || !action.is_empty() {
+                    let title = format!("{} threat: {}", f.severity.label(), f.name);
+                    let body = format!("PID {} · score {} · {}
 {}
 {}{}", key.0, f.score, f.confidence.label().to_lowercase() + " confidence", reason, util::redact(&f.path), if action.is_empty() { String::new() } else { format!("
 {action}") });
-                if self.notify {
-                    out.push((title, body));
+                    if self.notify {
+                        out.push((title, body));
+                    }
                 }
             }
+            // Schedule at most one automatic background-priority memory scan per snapshot, only for
+            // surviving High / Critical processes that haven't been scanned yet (zero cost on clean PCs).
+            if !quarantined_now && auto_mem_candidate.is_none() && !self.auto_mem_done.contains(key) && !self.auto_mem_busy.load(Ordering::Relaxed) {
+                auto_mem_candidate = Some(*key);
+            }
+        }
+        if let Some((pid, create)) = auto_mem_candidate {
+            self.auto_mem_done.insert((pid, create));
+            self.spawn_memscan(pid, create, true);
         }
         if !out.is_empty() {
             self.refresh_lists();

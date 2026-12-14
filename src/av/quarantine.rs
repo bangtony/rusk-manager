@@ -185,31 +185,27 @@ fn ensure_store(store: Store) -> Result<std::path::PathBuf, String> {
 
 // ---------------------------------------------------------------- crypto
 
-fn random(n: usize) -> Vec<u8> {
-    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-    let mut b = vec![0u8; n];
-    unsafe {
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    }
-    b
+fn random(n: usize) -> Result<Vec<u8>, String> {
+    util::random_bytes(n)
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
-    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_HMAC_SHA256_ALG_HANDLE};
-    let mut out = [0u8; 32];
-    unsafe {
-        let _ = BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, Some(key), data, &mut out);
-    }
-    out
+fn hmac(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {
+    util::hmac_sha256(key, data)
 }
 
-fn sha256_bytes(data: &[u8]) -> String {
-    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
-    let mut out = [0u8; 32];
-    unsafe {
-        let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
+fn sha256_bytes(data: &[u8]) -> Result<String, String> {
+    util::sha256_bytes(data)
+}
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn aes(key: &[u8], iv: &[u8], data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
@@ -256,9 +252,13 @@ fn master_key(store: Store) -> Result<Vec<u8>, String> {
     let f = d.join("master.key");
     let machine = store == Store::Machine;
     if let Ok(blob) = std::fs::read(&f) {
-        return dpapi(&blob, false, machine);
+        let key = dpapi(&blob, false, machine)?;
+        if key.len() != 64 {
+            return Err("Master key has invalid length".into());
+        }
+        return Ok(key);
     }
-    let key = random(64);
+    let key = random(64)?;
     let blob = dpapi(&key, true, machine)?;
     std::fs::write(&f, blob).map_err(|e| e.to_string())?;
     let _ = if machine { set_acl(&f, SDDL_CONTAINER_MACHINE) } else { set_acl(&f, &user_sddl(true)) };
@@ -267,33 +267,40 @@ fn master_key(store: Store) -> Result<Vec<u8>, String> {
 
 /// enc key (32) + mac key (32) → MAGIC | iv(16) | ciphertext | hmac(32).
 fn seal(keys: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
-    let iv = random(16);
+    if keys.len() < 64 {
+        return Err("Invalid key length".into());
+    }
+    let iv = random(16)?;
     let ct = aes(&keys[..32], &iv, plain, true)?;
     let mut out = Vec::with_capacity(8 + 16 + ct.len() + 32);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&iv);
     out.extend_from_slice(&ct);
-    let tag = hmac(&keys[32..64], &out);
+    let tag = hmac(&keys[32..64], &out)?;
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
 fn unseal(keys: &[u8], blob: &[u8]) -> Result<Vec<u8>, String> {
+    if keys.len() < 64 {
+        return Err("Invalid key length".into());
+    }
     if blob.len() < 8 + 16 + 16 + 32 || &blob[..8] != MAGIC {
         return Err("Not a quarantine container".into());
     }
     let (body, tag) = blob.split_at(blob.len() - 32);
-    if hmac(&keys[32..64], body) != tag {
+    let expected = hmac(&keys[32..64], body)?;
+    if !util::ct_eq(&expected, tag) {
         return Err("Container integrity check failed (HMAC): it was modified or damaged".into());
     }
     aes(&keys[..32], &body[8..24], &body[24..], false)
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    util::hex_encode(b)
 }
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
+    util::hex_decode(s).unwrap_or_default()
 }
 
 /// Parts: (kind, path, data). kind: 0 = main file, 1 = alternate data stream, 2 = attachment.
@@ -351,7 +358,10 @@ const CRITICAL: [&str; 9] = ["csrss.exe", "lsass.exe", "smss.exe", "wininit.exe"
 /// Files Rusk Manager refuses to quarantine.
 pub fn protected(path: &str) -> Option<String> {
     let pl = path.to_lowercase();
-    if util::in_windows(&pl) && super::sig::verify_cached(path).microsoft() {
+    let d = util::dirs();
+    let defender_dir = format!(r"{}\microsoft\windows defender", d.program_data);
+    let in_defender = util::under(&pl, &defender_dir) || d.program_files.iter().any(|pf| util::under(&pl, &format!(r"{pf}\windows defender")));
+    if (util::in_windows(&pl) || in_defender) && super::sig::verify_cached(path).microsoft() {
         return Some("a Microsoft-signed Windows component".into());
     }
     if std::env::current_exe().is_ok_and(|e| e.to_string_lossy().to_lowercase() == pl) {
@@ -591,6 +601,9 @@ pub fn execute(path: &str, rules: &[String], reason: &str, pids: &[u32], removal
     if let Some(why) = protected(path) {
         return Err(format!("Not quarantined: {why}"));
     }
+    if util::is_reparse_point(std::path::Path::new(path), false) {
+        return Err("Not quarantined: symbolic links / reparse points are not followed".into());
+    }
     let keys_master = master_key(store)?;
     let dir = ensure_store(store)?;
     let now = util::now_ms();
@@ -616,26 +629,31 @@ pub fn execute(path: &str, rules: &[String], reason: &str, pids: &[u32], removal
     }
     meta["ended"] = serde_json::json!(ended);
 
-    // 2. Open the exact file, writers excluded.
+    // 2. Open the exact file, writers excluded (OwnedHandle prevents handle leaks on every path).
     let w = to_wide_null(path);
-    let h = unsafe { CreateFileW(PCWSTR(w.as_ptr()), FILE_GENERIC_READ.0 | DELETE.0, FILE_SHARE_READ | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, None) };
-    let h = match h {
-        Ok(h) => h,
+    let h_raw = unsafe { CreateFileW(PCWSTR(w.as_ptr()), FILE_GENERIC_READ.0 | DELETE.0, FILE_SHARE_READ | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, None) };
+    let h = match h_raw {
+        Ok(h) => OwnedHandle(h),
         Err(e) => {
             set_state(store, &id, &mut meta, "Failed (open)");
-        let _ = std::fs::remove_file(meta_path(store, &id));
+            let _ = std::fs::remove_file(meta_path(store, &id));
             return Err(format!("The file can't be opened exclusively: {}", e.message()));
         }
     };
+    // Re-check canonical final path after opening so directory junctions / symlinks cannot bypass `protected()`.
+    if let Some(real_path) = util::final_path(h.0) {
+        if let Some(why) = protected(&real_path) {
+            set_state(store, &id, &mut meta, "Failed (protected)");
+            let _ = std::fs::remove_file(meta_path(store, &id));
+            return Err(format!("Not quarantined: {why}"));
+        }
+    }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe {
-        let _ = GetFileInformationByHandle(h, &mut info);
+        let _ = GetFileInformationByHandle(h.0, &mut info);
     }
     let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
     if size > 1 << 30 {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
         set_state(store, &id, &mut meta, "Failed (too large)");
         let _ = std::fs::remove_file(meta_path(store, &id));
         return Err("Files over 1 GB are not quarantined".into());
@@ -645,20 +663,24 @@ pub fn execute(path: &str, rules: &[String], reason: &str, pids: &[u32], removal
     while got < data.len() {
         let mut n = 0u32;
         let chunk = (data.len() - got).min(1 << 24);
-        if unsafe { ReadFile(h, Some(&mut data[got..got + chunk]), Some(&mut n), None) }.is_err() || n == 0 {
+        if unsafe { ReadFile(h.0, Some(&mut data[got..got + chunk]), Some(&mut n), None) }.is_err() || n == 0 {
             break;
         }
         got += n as usize;
     }
     if got != data.len() {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
         set_state(store, &id, &mut meta, "Failed (read)");
         let _ = std::fs::remove_file(meta_path(store, &id));
         return Err("The file could not be read completely".into());
     }
-    let sha = sha256_bytes(&data);
+    let sha = match sha256_bytes(&data) {
+        Ok(s) => s,
+        Err(e) => {
+            set_state(store, &id, &mut meta, "Failed (hash)");
+            let _ = std::fs::remove_file(meta_path(store, &id));
+            return Err(e);
+        }
+    };
     let links = hard_links(path);
     let mut parts = vec![(0u8, path.to_string(), data)];
     let mut stream_names = Vec::new();
@@ -703,33 +725,35 @@ pub fn execute(path: &str, rules: &[String], reason: &str, pids: &[u32], removal
     };
 
     // 4. Seal and verify before the original is touched.
-    let item_keys = random(64);
+    let item_keys = match random(64) {
+        Ok(k) => k,
+        Err(e) => {
+            fail(&mut meta, "Failed (rng)");
+            return Err(e);
+        }
+    };
     let plain = pack(&parts);
     let container = match seal(&item_keys, &plain) {
         Ok(c) => c,
         Err(e) => {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
             fail(&mut meta, "Failed (encryption)");
             return Err(e);
         }
     };
     let cpath = dir.join(format!("{id}.rq"));
     if let Err(e) = std::fs::write(&cpath, &container) {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
         fail(&mut meta, "Failed (write)");
         return Err(format!("The quarantine container could not be written: {e}"));
     }
     let _ = if store == Store::Machine { set_acl(&cpath, SDDL_CONTAINER_MACHINE) } else { set_acl(&cpath, &user_sddl(true)) };
-    let verified = std::fs::read(&cpath).ok().and_then(|b| unseal(&item_keys, &b).ok()).map(|p| unpack(&p)).and_then(|parts| parts.into_iter().find(|x| x.0 == 0)).is_some_and(|(_, _, d)| sha256_bytes(&d) == sha);
+    let verified = std::fs::read(&cpath)
+        .ok()
+        .and_then(|b| unseal(&item_keys, &b).ok())
+        .map(|p| unpack(&p))
+        .and_then(|parts| parts.into_iter().find(|x| x.0 == 0))
+        .is_some_and(|(_, _, d)| sha256_bytes(&d).ok().as_deref() == Some(sha.as_str()));
     if !verified {
         let _ = std::fs::remove_file(&cpath);
-        unsafe {
-            let _ = CloseHandle(h);
-        }
         fail(&mut meta, "Failed (verification)");
         return Err("The quarantine copy did not verify; the original and its autostart entries were left in place".into());
     }
@@ -749,11 +773,12 @@ pub fn execute(path: &str, rules: &[String], reason: &str, pids: &[u32], removal
         let _ = SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_NORMAL);
     }
     let disp = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
-    let deleted = unsafe { SetFileInformationByHandle(h, FileDispositionInfo, &disp as *const _ as *const c_void, std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) }.is_ok();
-    unsafe {
-        let _ = CloseHandle(h);
-    }
+    let deleted = unsafe { SetFileInformationByHandle(h.0, FileDispositionInfo, &disp as *const _ as *const c_void, std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32) }.is_ok();
+    drop(h);
     for l in &links {
+        if protected(l).is_some() || util::is_reparse_point(std::path::Path::new(l), false) {
+            continue;
+        }
         let lw = to_wide_null(l);
         unsafe {
             let _ = SetFileAttributesW(PCWSTR(lw.as_ptr()), FILE_ATTRIBUTE_NORMAL);
@@ -798,14 +823,18 @@ fn read_meta(store: Store, id: &str) -> Result<serde_json::Value, String> {
 pub fn restore(store: Store, id: &str, to_dir: Option<&str>) -> Result<String, String> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::Storage::FileSystem::{CreateFileW, SetFileAttributesW, SetFileTime, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING};
-    let mut meta = read_meta(store, id)?;
+    let meta = read_meta(store, id)?;
     let original = meta.get("original").and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let target = match to_dir {
         Some(d) => std::path::Path::new(d).join(util::file_name(&original)).to_string_lossy().to_string(),
         None => original.clone(),
     };
-    if std::path::Path::new(&target).exists() {
+    let target_path = std::path::Path::new(&target);
+    if target_path.exists() {
         return Err(format!("A file already exists at {target}; it was not overwritten (use \"Restore to…\")"));
+    }
+    if util::is_reparse_point(target_path, true) {
+        return Err("Restore target or parent directory is a symbolic link / reparse point".into());
     }
     let parts = if store == Store::Legacy {
         let data: Vec<u8> = std::fs::read(store_dir(store).join(format!("{id}.bin"))).map_err(|e| e.to_string())?.iter().map(|b| b ^ 0x5A).collect();
@@ -817,15 +846,26 @@ pub fn restore(store: Store, id: &str, to_dir: Option<&str>) -> Result<String, S
     };
     let sha = meta.get("sha256").and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let main = parts.iter().find(|p| p.0 == 0).ok_or("Main file missing in the container")?;
-    if !sha.is_empty() && sha256_bytes(&main.2) != sha {
+    if !sha.is_empty() && !util::ct_eq(sha256_bytes(&main.2)?.as_bytes(), sha.as_bytes()) {
         return Err("SHA-256 mismatch: the quarantined content is not the original file".into());
     }
-    if let Some(parent) = std::path::Path::new(&target).parent() {
+    if let Some(parent) = target_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        if util::is_reparse_point(parent, true) {
+            return Err("Restore directory is a symbolic link / reparse point".into());
+        }
     }
-    // Write next to the target, then rename into place.
-    let tmp = format!("{target}.rusk-restore");
-    std::fs::write(&tmp, &main.2).map_err(|e| format!("Could not write the file back: {e}"))?;
+    // Write to an unpredictable new file next to the target (never following pre-planted symlinks), then rename.
+    let nonce = hex(&random(8)?);
+    let tmp = format!("{target}.rusk-restore-{nonce}");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("Could not write the file back: {e}"))?;
+        f.write_all(&main.2).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Could not write the file back: {e}")
+        })?;
+    }
     std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("Could not put the file in place: {e}")
@@ -836,8 +876,12 @@ pub fn restore(store: Store, id: &str, to_dir: Option<&str>) -> Result<String, S
                 let _ = std::fs::write(format!("{target}{name}"), d);
             }
             2 => {
-                if !std::path::Path::new(name).exists() {
-                    let _ = std::fs::write(name, d);
+                let ap = std::path::Path::new(name);
+                if !ap.exists() && !util::is_reparse_point(ap, true) {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(ap) {
+                        let _ = f.write_all(d);
+                    }
                 }
             }
             _ => {}
@@ -846,7 +890,7 @@ pub fn restore(store: Store, id: &str, to_dir: Option<&str>) -> Result<String, S
     let tw = to_wide_null(&target);
     if to_dir.is_none() {
         if let Some(sddl) = meta.get("sddl").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-            let _ = set_acl(std::path::Path::new(&target), sddl);
+            let _ = set_acl(target_path, sddl);
         }
     }
     if let Some(t) = meta.get("times").and_then(|x| x.as_array()) {
@@ -876,16 +920,28 @@ pub fn restore(store: Store, id: &str, to_dir: Option<&str>) -> Result<String, S
     unblock_hash(&sha);
     shred(&store_dir(store).join(format!("{id}.{}", if store == Store::Legacy { "bin" } else { "rq" })));
     let _ = std::fs::remove_file(meta_path(store, id));
-    set_state(store, id, &mut meta, "Restored");
-    let _ = std::fs::remove_file(meta_path(store, id));
     audit("RESTORE", &format!("{} → {} (autostart entries restored: {restored_autostart})", util::redact(&original), util::redact(&target)));
     Ok(target)
 }
 
-/// Overwrites a file with zeros before deleting it.
+/// Overwrites a file with zeros in fixed-size chunks before deleting it (never allocates > 64 KB).
 fn shred(p: &std::path::Path) {
+    use std::io::Write;
     if let Ok(m) = std::fs::metadata(p) {
-        let _ = std::fs::write(p, vec![0u8; m.len().min(1 << 30) as usize]);
+        let mut left = m.len().min(1 << 30);
+        if left > 0 {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p) {
+                let zeros = [0u8; 64 * 1024];
+                while left > 0 {
+                    let chunk = (left as usize).min(zeros.len());
+                    if f.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    left -= chunk as u64;
+                }
+                let _ = f.sync_data();
+            }
+        }
     }
     let _ = std::fs::remove_file(p);
 }
@@ -898,17 +954,25 @@ pub fn delete(store: Store, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Elevated job file (`--av-qjob <file>`): {op, path, rules, pids, removals, block, store, id,
-/// to}. Writes `<file>.result` = {"ok": bool, "msg": string}.
-pub fn run_job(file: &str) -> i32 {
-    let Some(v) = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return 2 };
+/// Validates a job ID (strict lowercase hex, 16..=64 chars) so it can never traverse paths.
+fn valid_job_id(id: &str) -> bool {
+    (16..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Protected result path inside the Machine quarantine store (admins write, users read).
+pub fn job_result_path(job_id: &str) -> Option<std::path::PathBuf> {
+    valid_job_id(job_id).then(|| store_dir(Store::Machine).join(format!("job-{job_id}.result")))
+}
+
+/// Executes a parsed quarantine job JSON directly in-process.
+pub fn run_job_value(v: &serde_json::Value) -> Result<String, String> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let store = match s("store").as_str() {
         "User" => Store::User,
         "Legacy" => Store::Legacy,
         _ => Store::Machine,
     };
-    let r = match s("op").as_str() {
+    match s("op").as_str() {
         "quarantine" => {
             let rules: Vec<String> = v.get("rules").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
             let pids: Vec<u32> = v.get("pids").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|r| r.as_u64().map(|p| p as u32)).collect()).unwrap_or_default();
@@ -918,12 +982,56 @@ pub fn run_job(file: &str) -> i32 {
         "restore" => restore(store, &s("id"), Some(s("to")).filter(|t| !t.is_empty()).as_deref()),
         "delete" => delete(store, &s("id")).map(|_| String::new()),
         _ => Err("Unknown job".into()),
-    };
+    }
+}
+
+/// Removes stale `job-*.result` files (> 1 hour old) from the protected Machine store.
+fn sweep_old_job_results(dir: &std::path::Path) {
+    let cutoff = util::now_ms() - 3_600_000;
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("job-") && name.ends_with(".result") {
+            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            if mtime > 0 && mtime < cutoff {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Elevated job file (`--av-qjob <file> <sha256> <job_id>`).
+/// Verifies SHA-256 against the argv digest (defeating TOCTOU/tampering in user-writable folders)
+/// and writes the result inside the admin-writable Machine store (defeating symlink EoP).
+pub fn run_job(file: &str, expected_sha: &str, job_id: &str) -> i32 {
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) || !valid_job_id(job_id) {
+        audit("ELEVATED_JOB_REJECTED", "invalid arguments");
+        return 2;
+    }
+    let path = std::path::Path::new(file);
+    if util::is_reparse_point(path, true) {
+        audit("ELEVATED_JOB_REJECTED", "reparse point in job path");
+        return 2;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return 2 };
+    let Ok(actual_sha) = sha256_bytes(&bytes) else { return 2 };
+    if !util::ct_eq(actual_sha.as_bytes(), expected_sha.to_ascii_lowercase().as_bytes()) {
+        audit("ELEVATED_JOB_REJECTED", "job payload SHA-256 mismatch (tampered)");
+        return 2;
+    }
+    let Some(v) = serde_json::from_slice::<serde_json::Value>(&bytes).ok() else { return 2 };
+    let r = run_job_value(&v);
     let out = match &r {
         Ok(m) => serde_json::json!({"ok": true, "msg": m}),
         Err(e) => serde_json::json!({"ok": false, "msg": e}),
     };
-    let _ = std::fs::write(format!("{file}.result"), out.to_string());
+    if let Ok(dir) = ensure_store(Store::Machine) {
+        sweep_old_job_results(&dir);
+        if let Some(res_path) = job_result_path(job_id) {
+            let _ = std::fs::write(&res_path, out.to_string());
+            let _ = set_acl(&res_path, SDDL_META_MACHINE);
+        }
+    }
     if r.is_ok() { 0 } else { 1 }
 }
 
@@ -936,5 +1044,40 @@ fn proc_name(pid: u32) -> String {
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
         if ok { util::file_name(&String::from_utf16_lossy(&buf[..len as usize])).to_string() } else { String::new() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_seal_unseal_and_tamper() {
+        let keys = random(64).expect("rng");
+        let plain = b"sensitive quarantined payload";
+        let blob = seal(&keys, plain).expect("seal");
+        assert_eq!(unseal(&keys, &blob).expect("unseal"), plain);
+        // Flip one bit in ciphertext.
+        let mut bad = blob.clone();
+        bad[30] ^= 0x01;
+        assert!(unseal(&keys, &bad).is_err());
+        // Flip one bit in HMAC tag.
+        let mut bad_tag = blob.clone();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x80;
+        assert!(unseal(&keys, &bad_tag).is_err());
+    }
+
+    #[test]
+    fn run_job_rejects_bad_digest_or_id() {
+        assert!(!valid_job_id("../escape"));
+        assert!(!valid_job_id("short"));
+        assert!(valid_job_id("0123456789abcdef0123456789abcdef"));
+        // Mismatched digest must be rejected with code 2.
+        let p = std::env::temp_dir().join(format!("rusk-badjob-{}.json", util::now_ms()));
+        std::fs::write(&p, br#"{"op":"delete"}"#).unwrap();
+        let code = run_job(&p.to_string_lossy(), &"0".repeat(64), "0123456789abcdef0123456789abcdef");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(code, 2);
     }
 }
