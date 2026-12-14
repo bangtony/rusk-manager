@@ -105,6 +105,8 @@ pub struct Group {
 pub enum Row {
     Group(usize),
     Child(usize, usize),
+    /// A service hosted by a process (pid, index in `proc_services[pid]`), like Task Manager.
+    Service(u32, usize),
 }
 
 /// Parents that never take in the processes they start (the shell and the system).
@@ -238,6 +240,11 @@ impl Rusk {
         for gi in order {
             rows.push(Row::Group(gi));
             let gr = &self.groups[gi];
+            let services_of = |pid: u32| self.proc_services.get(&pid).map(|v| v.len()).unwrap_or(0);
+            if self.expanded.contains(&gr.key) && gr.members.len() == 1 {
+                let pid = procs[gr.members[0]].pid;
+                rows.extend((0..services_of(pid)).map(|k| Row::Service(pid, k)));
+            }
             if self.expanded.contains(&gr.key) && gr.members.len() > 1 {
                 let mut kids = gr.members.clone();
                 fn pk(p: &Proc) -> (f32, u64, f64, &str, bool) {
@@ -251,7 +258,11 @@ impl Rusk {
                         o
                     }
                 });
-                rows.extend(kids.into_iter().map(|i| Row::Child(gi, i)));
+                for i in kids {
+                    rows.push(Row::Child(gi, i));
+                    let pid = procs[i].pid;
+                    rows.extend((0..services_of(pid)).map(|k| Row::Service(pid, k)));
+                }
             }
         }
         self.proc_rows = rows;
@@ -464,8 +475,134 @@ impl Rusk {
         row.into_any_element()
     }
 
+    /// A service row: gear icon and the service's display name; no resource values (they belong
+    /// to the hosting process), like Task Manager.
+    fn render_service_row(&mut self, ix: usize, pid: u32, k: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some((display, name)) = self.proc_services.get(&pid).and_then(|v| v.get(k)).cloned() else { return div().into_any_element() };
+        let selected = self.svc_sel.as_ref().is_some_and(|s| s.0 == pid && s.1 == name);
+        let cols = self.proc_cols.clone();
+        // Task Manager's own service icon (two gears) from its resources.
+        let service_icon = super::icons::small_icon(cx, &tm_icon(2), false);
+        let mut row = div()
+            .id(("svc", ix))
+            .flex()
+            .w(px(self.cols_width()))
+            .h(px(style::ROW_H))
+            .pl(px(8.))
+            .font_family(style::FONT_LIST)
+            .text_size(px(12.))
+            .when(selected, |el| el.bg(c(style::ROW_SELECTED)))
+            .when(!selected, |el| el.hover(|s| s.bg(c(style::ROW_HOVER))));
+        for (col, w) in cols {
+            row = row.child(match col {
+                Col::Name => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(px(w))
+                    .h_full()
+                    .pl(px(52.))
+                    .pr(px(6.))
+                    .gap(px(7.))
+                    .overflow_hidden()
+                    .child(div().flex_none().size(px(16.)).when_some(service_icon.clone(), |el, i| el.child(img(i).size(px(16.)))))
+                    .child(div().flex_1().min_w_0().truncate().child(display.clone()))
+                    .into_any_element(),
+                _ => div().flex_none().w(px(w)).h_full().into_any_element(),
+            });
+        }
+        let n2 = name.clone();
+        row.on_click(cx.listener(move |this, _, _, cx| {
+            this.svc_sel = Some((pid, n2.clone()));
+            this.proc_sel = None;
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+            this.svc_sel = Some((pid, name.clone()));
+            this.proc_sel = None;
+            this.service_row_menu(pid, name.clone(), cx);
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
+    fn service_row_menu(&mut self, pid: u32, name: String, cx: &mut Context<Self>) {
+        use crate::win32::menu::Item;
+        let items = vec![Item::cmd(1, "Open Services", true).default_item(), Item::cmd(2, "Go to details", true), Item::Sep, Item::cmd(3, "Search online", true)];
+        let rx = super::popup_menu(self.hwnd, items);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(cmd)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match cmd {
+                        1 => {
+                            this.service_sel = Some(name.clone());
+                            this.set_page(super::app::Page::Services, cx);
+                        }
+                        2 => {
+                            this.det_sel = Some(pid);
+                            this.set_page(super::app::Page::Details, cx);
+                            this.reveal_detail(pid);
+                        }
+                        3 => crate::win32::shell_run::open(&format!("https://www.bing.com/search?q={}", url_encode(&name))),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Typing letters selects the next row whose name starts with them (several letters typed
+    /// quickly form a prefix; the same letter again moves to the next match), like Task Manager.
+    pub(super) fn type_to_select(&mut self, ch: char, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.type_at) > std::time::Duration::from_millis(1000) {
+            self.type_buf.clear();
+        }
+        self.type_at = now;
+        let c = ch.to_ascii_lowercase();
+        let repeat = self.type_buf.len() == 1 && self.type_buf.starts_with(c);
+        if !repeat {
+            self.type_buf.push(c);
+        }
+        let prefix = self.type_buf.clone();
+        let title_of = |this: &Self, r: &Row| -> String {
+            match *r {
+                Row::Group(gi) => this.groups[gi].title.to_lowercase(),
+                Row::Child(_, i) => this.snap.procs[i].title().to_lowercase(),
+                Row::Service(pid, k) => this.proc_services.get(&pid).and_then(|v| v.get(k)).map(|s| s.0.to_lowercase()).unwrap_or_default(),
+            }
+        };
+        let key_of = |this: &Self, r: &Row| -> Option<(u32, i64)> {
+            match *r {
+                Row::Group(gi) => Some(this.groups[gi].key),
+                Row::Child(_, i) => Some((this.snap.procs[i].pid, this.snap.procs[i].create)),
+                Row::Service(..) => None,
+            }
+        };
+        let n = self.proc_rows.len();
+        let cur = self.proc_rows.iter().position(|r| key_of(self, r).is_some() && key_of(self, r) == self.proc_sel);
+        // A new prefix starts at the current row; the same letter again starts after it.
+        let start = match (cur, repeat || prefix.len() == 1) {
+            (Some(i), true) => i + 1,
+            (Some(i), false) => i,
+            (None, _) => 0,
+        };
+        let found = (0..n).map(|k| (start + k) % n).find(|&i| key_of(self, &self.proc_rows[i]).is_some() && title_of(self, &self.proc_rows[i]).starts_with(&prefix));
+        if let Some(i) = found {
+            self.proc_sel = key_of(self, &self.proc_rows[i]);
+            self.svc_sel = None;
+            self.proc_scroll.scroll_to_item(i, gpui::ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
     fn render_proc_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.proc_rows.get(ix).copied() else { return div().into_any_element() };
+        if let Row::Service(pid, k) = row {
+            return self.render_service_row(ix, pid, k, cx);
+        }
         let total_mem = self.snap.mem.total.max(1) as f32;
         let (threat, weak) = match row {
             Row::Group(gi) => (self.groups[gi].threat > 0, self.groups[gi].weak),
@@ -473,17 +610,20 @@ impl Rusk {
                 let f = self.findings.get(&(self.snap.procs[i].pid, self.snap.procs[i].create));
                 (f.is_some_and(|f| f.flagged()), f.is_some_and(|f| !f.flagged()))
             }
+            Row::Service(..) => (false, false),
         };
         let (key, title, icon, count, cpu, mem, io, eff, susp, expandable, child) = match row {
             Row::Group(gi) => {
                 let gr = &self.groups[gi];
                 let title = if gr.members.len() > 1 { format!("{} ({})", gr.title, gr.members.len()) } else { gr.title.clone() };
-                (gr.key, title, gr.icon.clone(), gr.members.len(), gr.cpu, gr.mem, gr.io, gr.efficiency, gr.suspended, gr.members.len() > 1 || gr.windowed, false)
+                let has_services = gr.members.iter().any(|&i| self.proc_services.get(&self.snap.procs[i].pid).is_some_and(|v| !v.is_empty()));
+                (gr.key, title, gr.icon.clone(), gr.members.len(), gr.cpu, gr.mem, gr.io, gr.efficiency, gr.suspended, gr.members.len() > 1 || gr.windowed || has_services, false)
             }
             Row::Child(_, i) => {
                 let p = &self.snap.procs[i];
                 ((p.pid, p.create), p.title().to_string(), p.info.path.clone(), 1, p.cpu, p.private_ws, p.io, p.efficiency, p.suspended, false, true)
             }
+            Row::Service(..) => return div().into_any_element(),
         };
         let _ = count;
         let selected = self.proc_sel == Some(key);
@@ -492,7 +632,9 @@ impl Rusk {
         let total_io: f64 = self.snap.procs.iter().map(|p| p.io).sum();
         let max_active = self.snap.disks.iter().map(|d| d.active).fold(0.0, f32::max);
         let disk_pct = if total_io > 0.0 { (io / total_io) as f32 * max_active } else { 0.0 };
-        let icon_img = if icon.is_empty() { super::icons::small_icon(cx, "__exe", false) } else { super::icons::small_icon(cx, &icon, false) };
+        // Service Host processes: Task Manager's service-host icon (blue gear), like native.
+        let svchost = icon.to_lowercase().ends_with(r"\svchost.exe");
+        let icon_img = if svchost { super::icons::small_icon(cx, &tm_icon(3), false) } else if icon.is_empty() { super::icons::small_icon(cx, "__exe", false) } else { super::icons::small_icon(cx, &icon, false) };
         let chevron = div()
             .id(SharedString::from(format!("chev-{}-{}", key.0, key.1)))
             .flex()
@@ -581,6 +723,7 @@ impl Rusk {
             }))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 this.proc_sel = Some(key);
+                this.svc_sel = None;
                 if e.click_count() == 2 && expandable {
                     if !this.expanded.remove(&key) {
                         this.expanded.insert(key);
@@ -633,6 +776,12 @@ impl Rusk {
             .child(div().relative().flex().flex_col().flex_1().min_h_0().child(list).child(column_lines(&self.proc_cols.iter().map(|c| c.1).collect::<Vec<_>>())).when_some(scrollbar, |el, s| el.child(s)))
             .into_any_element()
     }
+}
+
+/// An icon of Task Manager's resources (`Taskmgr.exe.mun`): 2 = service, 3 = service host.
+fn tm_icon(index: u32) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"__spec:{root}\SystemResources\Taskmgr.exe.mun,{index}")
 }
 
 fn url_encode(s: &str) -> String {

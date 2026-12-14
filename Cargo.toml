@@ -1,6 +1,6 @@
 [package]
 name = "rusk-manager"
-version = "0.1.0"
+version = "0.1.1"
 description = "Rusk Manager — native Windows 11 Task Manager written in Rust with GPUI"
 authors = ["Rusk Manager"]
 edition = "2021"

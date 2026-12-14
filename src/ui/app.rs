@@ -161,6 +161,12 @@ pub struct Rusk {
     pub(super) sec_over_scroll: gpui::ScrollHandle,
     pub(super) toast_timer: i64,
     pub(super) q_plan: Option<super::security::QPlan>,
+    /// Services per hosting PID (display name, service name), shown under their processes.
+    pub(super) proc_services: HashMap<u32, Vec<(String, String)>>,
+    pub(super) svc_sel: Option<(u32, String)>,
+    /// Type-to-select prefix and when the last letter came.
+    pub(super) type_buf: String,
+    pub(super) type_at: std::time::Instant,
     pub(super) proc_scroll: UniformListScrollHandle,
     /// Processes columns: order and widths, and a header being dragged.
     pub(super) proc_cols: Vec<(super::processes::Col, f32)>,
@@ -277,6 +283,10 @@ impl Rusk {
             sec_over_scroll: gpui::ScrollHandle::new(),
             toast_timer: 0,
             q_plan: None,
+            proc_services: HashMap::new(),
+            svc_sel: None,
+            type_buf: String::new(),
+            type_at: std::time::Instant::now(),
             proc_scroll: UniformListScrollHandle::new(),
             proc_cols: super::processes::default_columns(),
             col_drag: None,
@@ -345,6 +355,9 @@ impl Rusk {
                 self.ticks += 1;
                 self.track_app_history(&s);
                 self.snap = s;
+                if self.ticks % 10 == 1 {
+                    self.refresh_proc_services(cx);
+                }
                 self.rebuild_groups();
                 if first {
                     crate::win32::instance::trace("first-snapshot");
@@ -357,6 +370,31 @@ impl Rusk {
             }
         }
         cx.notify();
+    }
+
+    /// Running services by hosting process (Processes shows them under the process).
+    fn refresh_proc_services(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async {
+            let mut map: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+            for s in crate::win32::services::services() {
+                if s.state == 4 && s.pid != 0 {
+                    map.entry(s.pid).or_default().push((s.display, s.name));
+                }
+            }
+            for v in map.values_mut() {
+                v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            }
+            map
+        });
+        cx.spawn(async move |this, cx| {
+            let map = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.proc_services = map;
+                this.rebuild_rows();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// New results from the security engine.
@@ -1085,6 +1123,21 @@ impl Render for Rusk {
             .text_size(px(14.))
             .text_color(c(style::TEXT))
             .when(!window.is_maximized(), |el| el.border_t_1().border_color(c(0x3a3a3a)))
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                if this.page != Page::Processes || this.search.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
+                let m = &e.keystroke.modifiers;
+                if m.control || m.alt || m.platform {
+                    return;
+                }
+                let key = &e.keystroke.key;
+                let ch = key.chars().next().filter(|c| key.chars().count() == 1 && c.is_ascii_alphanumeric());
+                if let Some(ch) = ch {
+                    this.type_to_select(ch, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| this.root_mouse_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.root_mouse_up(cx)))
             .child(self.outside_drag_listener(cx))
