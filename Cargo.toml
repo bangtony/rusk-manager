@@ -1,6 +1,6 @@
 [package]
 name = "rusk-manager"
-version = "0.1.2"
+version = "0.1.3"
 description = "Rusk Manager — native Windows 11 Task Manager written in Rust with GPUI"
 authors = ["Rusk Manager"]
 edition = "2021"
@@ -80,6 +80,15 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Day-to-day builds (`cargo build --profile fast`): same optimizations, but code generation is
+# split over all cores (16 units, no cross-crate LTO) and incremental, so a rebuild takes
+# seconds instead of the single-threaded fat-LTO link. GitHub releases use `release`.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # Same patched GPUI Windows backend and D3D11 renderer as File Rexplorer: GDI Classic text like
 # native Windows UI, WARP start + background hardware device (fast cold start, no flash).

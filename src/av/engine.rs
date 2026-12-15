@@ -87,7 +87,8 @@ pub struct Shared {
     pub started_ms: i64,
     pub admin: bool,
     /// Windows notifications waiting to be shown by the UI thread: (title, body).
-    pub notices: Vec<(String, String)>,
+    /// (title, body, image path of the process) — the toast shows the program's own icon.
+    pub notices: Vec<(String, String, String)>,
 }
 
 #[derive(Clone)]
@@ -781,7 +782,7 @@ impl Engine {
     /// New High / Critical processes: Critical ones are quarantined automatically (when enabled
     /// and allowed), High / Critical ones get a single background-priority memory scan to catch
     /// injection / hollowing, and both are announced with a Windows notification.
-    fn react(&mut self, snap: &Snapshot, found: &HashMap<(u32, i64), Finding>, suppressed: &HashSet<(u32, i64)>) -> Vec<(String, String)> {
+    fn react(&mut self, snap: &Snapshot, found: &HashMap<(u32, i64), Finding>, suppressed: &HashSet<(u32, i64)>) -> Vec<(String, String, String)> {
         use super::model::Severity;
         let mut out = Vec::new();
         let live: HashSet<(u32, i64)> = snap.procs.iter().map(|p| (p.pid, p.create)).collect();
@@ -849,7 +850,7 @@ impl Engine {
 {}{}", key.0, f.score, f.confidence.label().to_lowercase() + " confidence", reason, util::redact(&f.path), if action.is_empty() { String::new() } else { format!("
 {action}") });
                     if self.notify {
-                        out.push((title, body));
+                        out.push((title, body, f.path.clone()));
                     }
                 }
             }

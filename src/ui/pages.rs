@@ -143,6 +143,35 @@ impl Rusk {
         }
     }
 
+    fn startup_menu(&mut self, i: usize, cx: &mut Context<Self>) {
+        use crate::win32::menu::Item;
+        let Some(item) = self.startup.get(i).cloned() else { return };
+        let has_file = !item.target.is_empty() && std::path::Path::new(&item.target).exists();
+        let items = vec![
+            Item::cmd(1, if item.enabled { "Disable" } else { "Enable" }, true),
+            Item::Sep,
+            Item::cmd(2, "Open file location", has_file),
+            Item::cmd(3, "Search online", true),
+            Item::cmd(4, "Properties", has_file),
+        ];
+        let rx = super::popup_menu(self.hwnd, items);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(cmd)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match cmd {
+                        1 => this.set_startup(!item.enabled, cx),
+                        2 => crate::win32::shell_run::reveal(&item.target),
+                        3 => crate::win32::shell_run::open(&format!("https://www.bing.com/search?q={}", item.name.replace(' ', "+"))),
+                        4 => crate::win32::shell_run::properties(&item.target),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn render_startup(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let bios = self.bios_s.map(|s| format!("Last BIOS time:  {s:.1} seconds")).unwrap_or_default();
         let header = div()
@@ -166,6 +195,11 @@ impl Rusk {
                     .pl(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.startup_sel = Some(i);
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        this.startup_sel = Some(i);
+                        this.startup_menu(i, cx);
                         cx.notify();
                     }))
                     .child(icon_cell(cx, &item.target, item.name.clone(), 206.0, 22.0))
@@ -192,6 +226,31 @@ impl Rusk {
             crate::win32::users::disconnect(id);
         }
         cx.notify();
+    }
+
+    fn user_menu(&mut self, id: u32, cx: &mut Context<Self>) {
+        use crate::win32::menu::Item;
+        let expanded = self.users_expanded.contains(&id);
+        let items = vec![Item::cmd(1, if expanded { "Collapse" } else { "Expand" }, true).default_item(), Item::cmd(2, "Disconnect", true), Item::Sep, Item::cmd(3, "Manage user accounts", true)];
+        let rx = super::popup_menu(self.hwnd, items);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(cmd)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match cmd {
+                        1 => {
+                            if !this.users_expanded.remove(&id) {
+                                this.users_expanded.insert(id);
+                            }
+                        }
+                        2 => this.disconnect_user(cx),
+                        3 => crate::win32::shell_run::open("ms-settings:otherusers"),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn render_users(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -231,6 +290,11 @@ impl Rusk {
                 row_base(("user", id as usize), selected, 28.)
                     .w(px(8. + 208. + 120. + 4. * 73.))
                     .pl(px(8.))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        this.user_sel = Some(id);
+                        this.user_menu(id, cx);
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         this.user_sel = Some(id);
                         if e.click_count() == 2 && !this.users_expanded.remove(&id) {
@@ -488,6 +552,71 @@ impl Rusk {
 
     // ------------------------------------------------------------ Services
 
+    /// Start / Stop / Restart off the UI thread; errors in a message box; the list refreshes.
+    pub(super) fn service_action(&mut self, s: crate::win32::services::Service, action: crate::win32::services::Action, cx: &mut Context<Self>) {
+        let hwnd = self.hwnd;
+        let name = s.name.clone();
+        let task = cx.background_executor().spawn(async move { crate::win32::services::control(&name, action) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let title = s.display.clone();
+                std::thread::spawn(move || crate::win32::shell_run::message(hwnd, &title, &e));
+            }
+            let _ = this.update(cx, |this, cx| this.load_page_data(cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn service_action_selected(&mut self, action: crate::win32::services::Action, cx: &mut Context<Self>) {
+        if let Some(s) = self.service_sel.as_ref().and_then(|n| self.services.iter().find(|s| &s.name == n)).cloned() {
+            self.service_action(s, action, cx);
+        }
+    }
+
+    fn service_menu(&mut self, s: crate::win32::services::Service, cx: &mut Context<Self>) {
+        use crate::win32::menu::Item;
+        use crate::win32::services::Action;
+        let running = s.state == 4;
+        let stopped = s.state == 1;
+        let items = vec![
+            Item::cmd(1, "Start", stopped),
+            Item::cmd(2, "Stop", running),
+            Item::cmd(3, "Restart", running),
+            Item::Sep,
+            Item::cmd(4, "Open Services", true),
+            Item::cmd(5, "Search online", true),
+            Item::cmd(6, "Go to details", s.pid != 0),
+        ];
+        let rx = super::popup_menu(self.hwnd, items);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(cmd)) = rx.await else { return };
+            let action = match cmd {
+                1 => Some(Action::Start),
+                2 => Some(Action::Stop),
+                3 => Some(Action::Restart),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let _ = this.update(cx, |this, cx| this.service_action(s.clone(), action, cx));
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                match cmd {
+                    4 => crate::win32::shell_run::open("services.msc"),
+                    5 => crate::win32::shell_run::open(&format!("https://www.bing.com/search?q={}", s.display.replace(' ', "+"))),
+                    6 => {
+                        this.det_sel = Some(s.pid);
+                        this.set_page(super::app::Page::Details, cx);
+                        this.reveal_detail(s.pid);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_services(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let header = div()
             .flex()
@@ -498,7 +627,8 @@ impl Rusk {
             .child(table::header("Name", 170.0, false, Some(false), 26.0))
             .child(table::header("PID", 60.0, false, None, 26.0))
             .child(table::header("Description", 300.0, false, None, 26.0))
-            .child(table::header("Status", 90.0, false, None, 26.0));
+            .child(table::header("Status", 90.0, false, None, 26.0))
+            .child(table::header("Group", 180.0, false, None, 26.0));
         let list: std::rc::Rc<Vec<crate::win32::services::Service>> = std::rc::Rc::new(self.services.iter().filter(|s| self.matches(&[&s.name, &s.display], s.pid)).cloned().collect());
         let count = list.len();
         let rows = uniform_list(
@@ -511,6 +641,8 @@ impl Rusk {
                         let name = s.name.clone();
                         // "Go to service(s)" selects every service of that process.
                         let selected = this.service_sel.as_deref() == Some(name.as_str()) || (this.service_sel.is_none() && this.service_pid.is_some_and(|p| p == s.pid));
+                        let svc = s.clone();
+                        let icon = super::icons::small_icon(cx, &super::processes::tm_icon(2), false);
                         row_base(("svc", ix), selected, 19.)
                             .pl(px(4.))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -518,10 +650,29 @@ impl Rusk {
                                 this.service_sel = Some(name.clone());
                                 cx.notify();
                             }))
-                            .child(table::cell(s.name.clone(), 170.0, false))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                                this.service_pid = None;
+                                this.service_sel = Some(svc.name.clone());
+                                this.service_menu(svc.clone(), cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .w(px(170.))
+                                    .h_full()
+                                    .pl(px(6.))
+                                    .overflow_hidden()
+                                    .child(div().flex_none().size(px(16.)).when_some(icon, |el, i| el.child(img(i).size(px(16.)))))
+                                    .child(div().flex_1().min_w_0().truncate().child(s.name.clone())),
+                            )
                             .child(table::cell(if s.pid != 0 { s.pid.to_string() } else { String::new() }, 60.0, false))
                             .child(table::cell(s.display.clone(), 300.0, false))
                             .child(table::cell(s.status(), 90.0, false))
+                            .child(table::cell(s.group.clone(), 180.0, false))
                             .into_any_element()
                     })
                     .collect::<Vec<_>>()

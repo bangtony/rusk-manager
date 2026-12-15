@@ -107,6 +107,8 @@ pub enum Row {
     Child(usize, usize),
     /// A service hosted by a process (pid, index in `proc_services[pid]`), like Task Manager.
     Service(u32, usize),
+    /// The window of an app (process index), shown when the app row is expanded.
+    Window(usize),
 }
 
 /// Parents that never take in the processes they start (the shell and the system).
@@ -242,7 +244,11 @@ impl Rusk {
             let gr = &self.groups[gi];
             let services_of = |pid: u32| self.proc_services.get(&pid).map(|v| v.len()).unwrap_or(0);
             if self.expanded.contains(&gr.key) && gr.members.len() == 1 {
-                let pid = procs[gr.members[0]].pid;
+                let i = gr.members[0];
+                if procs[i].window.as_deref().is_some_and(|t| !t.is_empty()) {
+                    rows.push(Row::Window(i));
+                }
+                let pid = procs[i].pid;
                 rows.extend((0..services_of(pid)).map(|k| Row::Service(pid, k)));
             }
             if self.expanded.contains(&gr.key) && gr.members.len() > 1 {
@@ -258,6 +264,12 @@ impl Rusk {
                         o
                     }
                 });
+                // Windows of the app first (Task Manager lists them above its processes).
+                for &i in &kids {
+                    if procs[i].window.as_deref().is_some_and(|t| !t.is_empty()) {
+                        rows.push(Row::Window(i));
+                    }
+                }
                 for i in kids {
                     rows.push(Row::Child(gi, i));
                     let pid = procs[i].pid;
@@ -475,6 +487,49 @@ impl Rusk {
         row.into_any_element()
     }
 
+    /// The window of an app: its title with the app's icon; double-click switches to it.
+    fn render_window_row(&mut self, ix: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self.snap.procs.get(i).cloned() else { return div().into_any_element() };
+        let title = p.window.clone().unwrap_or_default();
+        let icon = if p.info.path.is_empty() { super::icons::small_icon(cx, "__exe", false) } else { super::icons::small_icon(cx, &p.info.path, false) };
+        let cols = self.proc_cols.clone();
+        let pid = p.pid;
+        let mut row = div()
+            .id(("win", ix))
+            .flex()
+            .w(px(self.cols_width()))
+            .h(px(style::ROW_H))
+            .pl(px(8.))
+            .font_family(style::FONT_LIST)
+            .text_size(px(12.))
+            .hover(|s| s.bg(c(style::ROW_HOVER)));
+        for (col, w) in cols {
+            row = row.child(match col {
+                Col::Name => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(px(w))
+                    .h_full()
+                    .pl(px(52.))
+                    .pr(px(6.))
+                    .gap(px(7.))
+                    .overflow_hidden()
+                    .child(div().flex_none().size(px(16.)).when_some(icon.clone(), |el, i| el.child(img(i).size(px(16.)))))
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .into_any_element(),
+                _ => div().flex_none().w(px(w)).h_full().into_any_element(),
+            });
+        }
+        row.on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+            if e.click_count() == 2 && crate::win32::procinfo::switch_to(&[pid]) && super::settings::flag("minimizeOnUse") {
+                crate::win32::shell_run::minimize(this.hwnd);
+            }
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
     /// A service row: gear icon and the service's display name; no resource values (they belong
     /// to the hosting process), like Task Manager.
     fn render_service_row(&mut self, ix: usize, pid: u32, k: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -572,13 +627,14 @@ impl Rusk {
                 Row::Group(gi) => this.groups[gi].title.to_lowercase(),
                 Row::Child(_, i) => this.snap.procs[i].title().to_lowercase(),
                 Row::Service(pid, k) => this.proc_services.get(&pid).and_then(|v| v.get(k)).map(|s| s.0.to_lowercase()).unwrap_or_default(),
+                Row::Window(_) => String::new(),
             }
         };
         let key_of = |this: &Self, r: &Row| -> Option<(u32, i64)> {
             match *r {
                 Row::Group(gi) => Some(this.groups[gi].key),
                 Row::Child(_, i) => Some((this.snap.procs[i].pid, this.snap.procs[i].create)),
-                Row::Service(..) => None,
+                Row::Service(..) | Row::Window(_) => None,
             }
         };
         let n = self.proc_rows.len();
@@ -603,6 +659,9 @@ impl Rusk {
         if let Row::Service(pid, k) = row {
             return self.render_service_row(ix, pid, k, cx);
         }
+        if let Row::Window(i) = row {
+            return self.render_window_row(ix, i, cx);
+        }
         let total_mem = self.snap.mem.total.max(1) as f32;
         let (threat, weak) = match row {
             Row::Group(gi) => (self.groups[gi].threat > 0, self.groups[gi].weak),
@@ -610,7 +669,7 @@ impl Rusk {
                 let f = self.findings.get(&(self.snap.procs[i].pid, self.snap.procs[i].create));
                 (f.is_some_and(|f| f.flagged()), f.is_some_and(|f| !f.flagged()))
             }
-            Row::Service(..) => (false, false),
+            Row::Service(..) | Row::Window(_) => (false, false),
         };
         let (key, title, icon, count, cpu, mem, io, eff, susp, expandable, child) = match row {
             Row::Group(gi) => {
@@ -623,7 +682,7 @@ impl Rusk {
                 let p = &self.snap.procs[i];
                 ((p.pid, p.create), p.title().to_string(), p.info.path.clone(), 1, p.cpu, p.private_ws, p.io, p.efficiency, p.suspended, false, true)
             }
-            Row::Service(..) => return div().into_any_element(),
+            Row::Service(..) | Row::Window(_) => return div().into_any_element(),
         };
         let _ = count;
         let selected = self.proc_sel == Some(key);
@@ -779,7 +838,7 @@ impl Rusk {
 }
 
 /// An icon of Task Manager's resources (`Taskmgr.exe.mun`): 2 = service, 3 = service host.
-fn tm_icon(index: u32) -> String {
+pub(super) fn tm_icon(index: u32) -> String {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     format!(r"__spec:{root}\SystemResources\Taskmgr.exe.mun,{index}")
 }

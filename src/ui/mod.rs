@@ -241,6 +241,15 @@ pub fn run() {
     if let Some(code) = crate::av::elevate::cli(&args) {
         std::process::exit(code);
     }
+    // `--test-toast`: one example threat notification (with a program's icon), then exit.
+    if args.iter().any(|a| a == "--test-toast") {
+        crate::win32::toast::register();
+        let notepad = format!(r"{}\System32\notepad.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+        let body = format!("PID 1234 · score 65 · high confidence\nTest notification from Rusk Manager\n{notepad}");
+        crate::win32::toast::show_with_icon("High threat: notepad.exe (test)", &body, &notepad);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::exit(0);
+    }
     // Restarted by an update: let the old process exit first (it still owns the host window).
     crate::win32::update::wait_for_previous();
     // Notification clicks: rusk-manager:security → Security > Detections, rusk-manager:open → the window.
@@ -321,8 +330,8 @@ pub fn run() {
                 while let Ok(Some(())) = ping_rx.try_next() {}
                 // Threat notifications (also with the window closed).
                 let notices = HUB.with(|h| h.borrow().av.as_ref().map(|a| std::mem::take(&mut a.shared.lock().notices)).unwrap_or_default());
-                for (title, body) in notices {
-                    crate::win32::toast::show(&title, &body);
+                for (title, body, image) in notices {
+                    crate::win32::toast::show_with_icon(&title, &body, &image);
                 }
                 let _ = cx.update(|cx| {
                     if let Some(v) = HUB.with(|h| h.borrow().view.clone()) {

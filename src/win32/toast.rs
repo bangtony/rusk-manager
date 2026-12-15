@@ -50,13 +50,35 @@ fn esc(s: &str) -> String {
 
 /// Shows a toast (on its own thread). Test instances only log it, unless RUSK_TOAST_TEST is set.
 pub fn show(title: &str, body: &str) {
+    show_with_icon(title, body, "");
+}
+
+/// The program's own icon as a PNG for the toast (cached per exe path).
+fn icon_png(image: &str) -> Option<String> {
+    if image.is_empty() || !std::path::Path::new(image).exists() {
+        return None;
+    }
+    let dir = crate::av::util::data_dir().join("toast-icons");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = image.to_lowercase().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let file = dir.join(format!("{name:016x}.png"));
+    if !file.exists() {
+        let png = super::icons::get_icon_png(image, false, super::icons::IconSize::Jumbo, 0).or_else(|| super::icons::get_icon_png(image, false, super::icons::IconSize::Large, 0))?;
+        std::fs::write(&file, png).ok()?;
+    }
+    Some(file.to_string_lossy().to_string())
+}
+
+/// A threat toast with the process's own icon (`image`: its exe path; empty = no image).
+pub fn show_with_icon(title: &str, body: &str, image: &str) {
     super::instance::trace(&format!("toast: {title} | {}", body.replace('\n', " / ")));
     if !super::instance::instance_suffix().is_empty() && std::env::var_os("RUSK_TOAST_TEST").is_none() {
         return;
     }
     let lines: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).map(esc).collect();
     let xml = format!(
-        r#"<toast activationType="protocol" launch="rusk-manager:security" scenario="reminder"><visual><binding template="ToastGeneric"><text>{}</text>{}</binding></visual><actions><action content="Open Rusk Manager" activationType="protocol" arguments="rusk-manager:security"/><action content="Dismiss" activationType="system" arguments="dismiss"/></actions><audio src="ms-winsoundevent:Notification.Default"/></toast>"#,
+        r#"<toast activationType="protocol" launch="rusk-manager:security" scenario="reminder"><visual><binding template="ToastGeneric">{}<text>{}</text>{}</binding></visual><actions><action content="Open Rusk Manager" activationType="protocol" arguments="rusk-manager:security"/><action content="Dismiss" activationType="system" arguments="dismiss"/></actions><audio src="ms-winsoundevent:Notification.Default"/></toast>"#,
+        icon_png(image).map(|p| format!(r#"<image placement="appLogoOverride" src="file:///{}"/>"#, esc(&p.replace('\\', "/")))).unwrap_or_default(),
         esc(title),
         lines.iter().take(4).map(|l| format!("<text>{l}</text>")).collect::<String>()
     );

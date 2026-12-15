@@ -479,7 +479,7 @@ impl Rusk {
                 .detach();
             }
             Page::Services => {
-                let task = cx.background_executor().spawn(async { crate::win32::services::services() });
+                let task = cx.background_executor().spawn(async { crate::win32::services::services_with_groups() });
                 cx.spawn(async move |this, cx| {
                     let list = task.await;
                     let _ = this.update(cx, |this, cx| {
@@ -802,6 +802,20 @@ impl Rusk {
                     .child(self.cmd_button("cmd-props", g::PROPERTIES, Some("Properties"), item.is_some(), |this, _, _| this.startup_properties(), cx))
                     .child(more);
             }
+            Page::Services => {
+                let sel = self.service_sel.as_ref().and_then(|n| self.services.iter().find(|s| &s.name == n));
+                let (stopped, running) = sel.map(|s| (s.state == 1, s.state == 4)).unwrap_or((false, false));
+                use crate::win32::services::Action;
+                bar = bar
+                    .child(run)
+                    .child(Self::cmd_separator())
+                    .child(self.cmd_button("svc-start", 0xE768, Some("Start"), stopped, |this, _, cx| this.service_action_selected(Action::Start, cx), cx))
+                    .child(self.cmd_button("svc-stop", 0xE71A, Some("Stop"), running, |this, _, cx| this.service_action_selected(Action::Stop, cx), cx))
+                    .child(self.cmd_button("svc-restart", 0xE72C, Some("Restart"), running, |this, _, cx| this.service_action_selected(Action::Restart, cx), cx))
+                    .child(Self::cmd_separator())
+                    .child(self.cmd_button("svc-open", g::SERVICES, Some("Open Services"), true, |_, _, _| crate::win32::shell_run::open("services.msc"), cx))
+                    .child(more);
+            }
             Page::Users => {
                 let sel = self.user_sel.is_some();
                 bar = bar
@@ -986,8 +1000,10 @@ impl Rusk {
                     return;
                 }
                 let max = f32::from(h.max_offset().y);
-                h.set_offset(gpui::point(px(0.), px(-((y - top) / height).clamp(0.0, 1.0) * max)));
-                let _ = this;
+                let next = ((y - top) / height).clamp(0.0, 1.0) * max;
+                h.set_offset(gpui::point(px(0.), px(-next)));
+                // Keep the button down and move: the thumb follows (a drag that starts here).
+                this.sb_drag = Some((id, h.clone(), y, next));
                 cx.notify();
             }))
             .child(up)

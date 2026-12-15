@@ -31,6 +31,10 @@ pub enum SigStatus {
 pub enum SigSource {
     Embedded,
     Catalog,
+    /// A file of an installed MSIX / Store package: covered by the package signature
+    /// (AppxSignature.p7x), which Windows verified at install time; the package folder is
+    /// writable only by the system.
+    Package,
     None,
     Unknown,
 }
@@ -64,7 +68,11 @@ impl SigInfo {
         match &self.status {
             SigStatus::NotChecked => "Not checked".into(),
             SigStatus::Verified => {
-                let src = if self.source == SigSource::Catalog { "catalog" } else { "embedded" };
+                let src = match self.source {
+                    SigSource::Catalog => "catalog",
+                    SigSource::Package => "Store package",
+                    _ => "embedded",
+                };
                 if self.signer.is_empty() { format!("Valid ({src})") } else { format!("Valid, {} ({src})", self.signer) }
             }
             SigStatus::NoSignature => "Not signed".into(),
@@ -140,11 +148,42 @@ pub fn verify(path: &str) -> SigInfo {
         match verify_catalog(path) {
             Some((0, signer, ms_chain)) => SigInfo { status: SigStatus::Verified, source: SigSource::Catalog, signer, ms_chain, checked_ms: now },
             Some((c, _, _)) => SigInfo { status: SigStatus::Invalid(c), source: SigSource::Catalog, signer: String::new(), ms_chain: false, checked_ms: now },
-            None => SigInfo { status: SigStatus::NoSignature, source: SigSource::None, signer: String::new(), ms_chain: false, checked_ms: now },
+            None => match package_signer(path) {
+                // The package signature was verified by Windows at install; a Microsoft
+                // publisher there is a Microsoft-signed component.
+                Some(signer) => {
+                    let ms = signer.to_lowercase().starts_with("microsoft");
+                    SigInfo { status: SigStatus::Verified, source: SigSource::Package, signer, ms_chain: ms, checked_ms: now }
+                }
+                None => SigInfo { status: SigStatus::NoSignature, source: SigSource::None, signer: String::new(), ms_chain: false, checked_ms: now },
+            },
         }
     } else {
         SigInfo { status: SigStatus::Invalid(code), source: SigSource::Embedded, signer: String::new(), ms_chain: false, checked_ms: now }
     }
+}
+
+/// For a file inside `Program Files\WindowsApps\<package>\` (with the package signature
+/// AppxSignature.p7x) or `Windows\SystemApps\<package>\`: the publisher (CN) from the package
+/// manifest. Only the system can write to these folders.
+fn package_signer(path: &str) -> Option<String> {
+    let pl = path.to_lowercase();
+    let d = super::util::dirs();
+    let roots: Vec<String> = d.program_files.iter().map(|pf| format!(r"{pf}\windowsapps\")).chain(std::iter::once(format!(r"{}\systemapps\", d.windows))).collect();
+    let root = roots.iter().find(|r| pl.starts_with(r.as_str()))?;
+    let rest = &path[root.len()..];
+    let pkg = rest.split('\\').next().filter(|p| !p.is_empty())?;
+    let pkg_dir = std::path::Path::new(&path[..root.len()]).join(pkg);
+    if root.contains("windowsapps") && !pkg_dir.join("AppxSignature.p7x").is_file() {
+        return None;
+    }
+    let manifest = std::fs::read_to_string(pkg_dir.join("AppxManifest.xml")).ok()?;
+    let i = manifest.find("<Identity")?;
+    let tag = &manifest[i..i + manifest[i..].find('>')?];
+    let j = tag.find("Publisher=\"")? + 11;
+    let publisher = &tag[j..j + tag[j..].find('"')?];
+    let cn = publisher.split(',').find_map(|p| p.trim().strip_prefix("CN=")).unwrap_or(publisher);
+    Some(cn.trim().to_string())
 }
 
 pub(crate) fn is_microsoft_chain(leaf: &str, root: &str) -> bool {
@@ -313,6 +352,8 @@ pub fn load_disk() {
         let code = a(2).and_then(|x| x.as_i64()).unwrap_or(-1);
         let status = match code {
             0 => SigStatus::Verified,
+            // Store-package files were "not signed" before package signatures were checked.
+            1 if k.contains(r"\windowsapps\") || k.contains(r"\systemapps\") => continue,
             1 => SigStatus::NoSignature,
             c if c > 1 => SigStatus::Invalid(c as u32),
             _ => continue,
@@ -321,6 +362,7 @@ pub fn load_disk() {
             Some(1) => SigSource::Embedded,
             Some(2) => SigSource::Catalog,
             Some(3) => SigSource::None,
+            Some(4) => SigSource::Package,
             _ => SigSource::Unknown,
         };
         let signer = a(4).and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -356,6 +398,7 @@ pub fn save_disk() {
             SigSource::Embedded => 1,
             SigSource::Catalog => 2,
             SigSource::None => 3,
+            SigSource::Package => 4,
             SigSource::Unknown => 0,
         };
         obj.insert(k.clone(), serde_json::json!([size, mtime, code, src, info.signer, info.checked_ms, info.ms_chain]));

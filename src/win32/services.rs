@@ -12,6 +12,8 @@ pub struct Service {
     pub display: String,
     pub pid: u32,
     pub state: u32,
+    /// The svchost group (`-k <group>`) of a shared service, else empty (Task Manager's "Group").
+    pub group: String,
 }
 
 impl Service {
@@ -25,6 +27,15 @@ impl Service {
             _ => "",
         }
     }
+}
+
+/// Services with their svchost group (one config query each: for the Services page).
+pub fn services_with_groups() -> Vec<Service> {
+    let mut list = services();
+    for s in &mut list {
+        s.group = service_group(&s.name).unwrap_or_default();
+    }
+    list
 }
 
 pub fn services() -> Vec<Service> {
@@ -45,6 +56,7 @@ pub fn services() -> Vec<Service> {
                     display: it.lpDisplayName.to_string().unwrap_or_default(),
                     pid: it.ServiceStatusProcess.dwProcessId,
                     state: it.ServiceStatusProcess.dwCurrentState.0,
+                    group: String::new(),
                 });
             }
         }
@@ -120,5 +132,107 @@ fn service_group(name: &str) -> Option<String> {
         }
         let _ = CloseServiceHandle(scm);
         result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+}
+
+fn wait_state(svc: windows::Win32::System::Services::SC_HANDLE, want: u32) -> bool {
+    use windows::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS};
+    for _ in 0..150 {
+        let mut st = SERVICE_STATUS::default();
+        unsafe {
+            if QueryServiceStatus(svc, &mut st).is_err() {
+                return false;
+            }
+        }
+        if st.dwCurrentState.0 == want {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Start / Stop / Restart a service (blocks up to ~15 s per step; call off the UI thread).
+/// Without the rights, the same is done by an elevated `sc.exe` (one UAC prompt).
+pub fn control(name: &str, action: Action) -> Result<(), String> {
+    use windows::Win32::System::Services::{ControlService, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP};
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let direct = unsafe {
+        (|| -> Result<(), (bool, String)> {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map_err(|e| (false, e.message()))?;
+            let svc = OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+            let svc = match svc {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err((e.code().0 as u32 == 0x80070005, e.message()));
+                }
+            };
+            let mut r = Ok(());
+            if matches!(action, Action::Stop | Action::Restart) {
+                let mut st = SERVICE_STATUS::default();
+                if let Err(e) = ControlService(svc, SERVICE_CONTROL_STOP, &mut st) {
+                    r = Err((e.code().0 as u32 == 0x80070005, e.message()));
+                } else if !wait_state(svc, 1) {
+                    r = Err((false, "The service did not stop in time".into()));
+                }
+            }
+            if r.is_ok() && matches!(action, Action::Start | Action::Restart) {
+                if let Err(e) = StartServiceW(svc, None) {
+                    r = Err((e.code().0 as u32 == 0x80070005, e.message()));
+                } else {
+                    wait_state(svc, 4);
+                }
+            }
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            r
+        })()
+    };
+    match direct {
+        Ok(()) => Ok(()),
+        Err((true, _)) => elevated_sc(name, action),
+        Err((false, e)) => Err(e),
+    }
+}
+
+fn elevated_sc(name: &str, action: Action) -> Result<(), String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let n = name.replace('"', "");
+    let cmd = match action {
+        Action::Start => format!("/c sc start \"{n}\""),
+        Action::Stop => format!("/c sc stop \"{n}\""),
+        Action::Restart => format!("/c sc stop \"{n}\" & ping -n 3 127.0.0.1 >nul & sc start \"{n}\""),
+    };
+    let params: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND::default(),
+        lpVerb: w!("runas"),
+        lpFile: w!("cmd.exe"),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|_| "Administrator permission was not given".to_string())?;
+        let mut code = 1u32;
+        if WaitForSingleObject(info.hProcess, 30_000).0 == 0 {
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        }
+        let _ = CloseHandle(info.hProcess);
+        if code == 0 { Ok(()) } else { Err(format!("sc.exe failed (code {code})")) }
     }
 }
